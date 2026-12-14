@@ -16,6 +16,7 @@ otra PC; en modo demo los dos routers comparten un único s-wan.
 import argparse
 import functools
 import ipaddress
+import logging
 import os
 import shutil
 import signal
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib import verificacion  # noqa: E402
 from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E402
@@ -31,14 +33,28 @@ from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E
 
 from mininet.cli import CLI  # noqa: E402
 from mininet.link import TCLink  # noqa: E402
-from mininet.log import output, setLogLevel  # noqa: E402
+from mininet.log import lg, output, setLogLevel  # noqa: E402
 from mininet.net import Mininet  # noqa: E402
 from mininet.node import Node, OVSBridge, OVSSwitch, RemoteController  # noqa: E402
 from mininet.util import quietRun  # noqa: E402
 
 
+TTY = sys.stdout.isatty()
+
+
+def c(codigo):
+    return codigo if TTY else ''
+
+
 def paso(msg):
-    print(f'\033[36m==>\033[0m {msg}', flush=True)
+    print(c('\033[36m') + '==>' + c('\033[0m') + ' ' + msg, flush=True)
+
+
+class SinAvisoHtb(logging.Filter):
+    """Oculta el aviso inofensivo 'quantum of class ... is big' de tc/htb."""
+
+    def filter(self, record):
+        return 'quantum of class' not in record.getMessage()
 
 
 class RouterLinux(Node):
@@ -141,8 +157,13 @@ def detener_iperf():
 # ----------------------------------------------------------------------
 # Banner
 # ----------------------------------------------------------------------
+def texto_wan(ctx):
+    bw = f"{ctx['bw']:g} Mbps" if ctx['bw'] else 'ancho de banda sin límite'
+    return f"{bw}, {ctx['delay'] or '0ms'} de retardo por sentido"
+
+
 def banner(ctx):
-    cfg, B, F = ctx['cfg'], '\033[1m', '\033[0m'
+    cfg, B, F = ctx['cfg'], c('\033[1m'), c('\033[0m')
     titulo = ('DEMO: RIOBAMBA + QUITO en una sola PC' if ctx['demo']
               else f"SEDE {cfg['sedes'][ctx['sedes'][0]]['titulo']}")
     L = ['', f'{B}' + '=' * 70, f'  {titulo}', '=' * 70 + F]
@@ -157,8 +178,7 @@ def banner(ctx):
     origen = ('fijado con --mtu' if ctx['mtu_manual'] else
               'demo' if ctx['demo'] else f"{ctx['underlay']['mtu']} − {cfg['vxlan']['overhead_bytes']} de VXLAN")
     L.append(f"  MTU Mininet: {ctx['mtu']} ({origen})")
-    L.append(f"  Enlace WAN:  {ctx['bw'] or 'sin límite'} Mbps, "
-             f"{ctx['delay'] or '0ms'} por sentido")
+    L.append(f"  Enlace WAN:  {texto_wan(ctx)}")
     L.append(f"  Controlador: {ctx['controller'] or 'ninguno (switches OVS standalone)'}")
     for sede in ctx['sedes']:
         s = cfg['sedes'][sede]
@@ -217,6 +237,15 @@ class CLISede(CLI):
                 self._ultimo_ctrl_c = ahora
                 output("\nCtrl+C: escribe 'exit' o pulsa Ctrl+C otra vez para salir y limpiar.\n")
 
+    def do_link(self, line):
+        """Sube o baja un enlace.  Uso: link <nodo1> <nodo2> <up|down>
+           Al subir, re-aplica las rutas estáticas: Linux las borra cuando
+           cae la interfaz (un router real las restaura solo)."""
+        super().do_link(line)
+        if line.split()[-1:] == ['up']:
+            for sede in self.ctx['sedes']:
+                rutas_estaticas(self.mn, self.ctx['cfg'], sede)
+
     def do_estado(self, _line):
         "Muestra el resumen de la sede (IPs, peer, MTU, enlace WAN)."
         output(banner(self.ctx) + '\n')
@@ -259,8 +288,7 @@ class CLISede(CLI):
                 intf.tc('%s qdisc del dev %s root')
             else:
                 intf.config(bw=self.ctx['bw'], delay=self.ctx['delay'])
-        output(f"Enlace WAN: {self.ctx['bw'] or 'sin límite'} Mbps, "
-               f"{self.ctx['delay'] or '0ms'} por sentido\n")
+        output(f"Enlace WAN: {texto_wan(self.ctx)}\n")
 
 
 # ----------------------------------------------------------------------
@@ -334,7 +362,9 @@ def main():
     else:
         cls_switch = OVSBridge
 
-    setLogLevel('info' if args.verbose else 'warning')
+    # 'output' es el nivel en que Mininet imprime la salida de los comandos del CLI
+    setLogLevel('info' if args.verbose else 'output')
+    lg.addFilter(SinAvisoHtb())
     os.makedirs(DIR_ESTADO, exist_ok=True)
     shaping = {'bw': bw, 'delay': delay}
     ctx = dict(cfg=cfg, demo=demo, sedes=sedes, peer=args.peer, underlay=underlay,
@@ -398,7 +428,7 @@ def main():
         print('\nInterrumpido.')
         codigo = 130
     except Exception as e:  # noqa: BLE001
-        print(f'\033[31mError: {e}\033[0m', file=sys.stderr)
+        print(f'Error: {e}', file=sys.stderr)
         codigo = 1
     finally:
         paso('Limpiando (iperf3, puerto VXLAN, Mininet)')
@@ -422,12 +452,13 @@ def comprobar_remoto(net, cfg, sede):
         out = router.cmd(f"arping -D -q -c 2 -w 3 -I {intf_wan(cfg, sede)} "
                          f"{local['router']['ip_wan']}; echo rc=$?")
         if 'rc=1' in out:
-            return ('\033[31m¡CONFLICTO! Otro equipo ya usa '
+            return (c('\033[31m') + '¡CONFLICTO! Otro equipo ya usa '
                     f"{local['router']['ip_wan']}: ¿la otra PC también levantó "
-                    f"{local['titulo']}? Debe levantar {remota['titulo']}.\033[0m")
+                    f"{local['titulo']}? Debe levantar {remota['titulo']}." + c('\033[0m'))
     out = router.cmd(f"ping -c 3 -W 1 {remota['router']['ip_wan']} >/dev/null; echo rc=$?")
     if 'rc=0' in out:
-        return f"\033[32m{remota['router']['nombre']} responde por el túnel ✔\033[0m"
+        return (c('\033[32m') + f"{remota['router']['nombre']} responde por el túnel ✔"
+                + c('\033[0m'))
     return (f"{remota['router']['nombre']} aún no responde (normal si todavía no "
             f"levantaste {remota['titulo']} en la otra PC; luego usa 'verificar')")
 

@@ -1,6 +1,9 @@
 # Funciones comunes para los scripts bash (se carga con "source").
 # shellcheck shell=bash
 
+# No dejar __pycache__ de root dentro del repo
+export PYTHONDONTWRITEBYTECODE=1
+
 if [[ -t 1 ]]; then
   C_OK=$'\033[32m'; C_ERR=$'\033[31m'; C_AV=$'\033[33m'; C_INF=$'\033[36m'; C_B=$'\033[1m'; C_0=$'\033[0m'
 else

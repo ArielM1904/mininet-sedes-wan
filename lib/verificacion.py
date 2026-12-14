@@ -38,7 +38,7 @@ def ejecutar(pid, cmd, timeout=30):
 
 def _rtt(salida):
     m = re.search(r'= [\d.]+/([\d.]+)/', salida)
-    return float(m.group(1)) if m else None
+    return f'{float(m.group(1)):.1f} ms' if m else 'sin respuesta'
 
 
 def _perdida(salida):
@@ -86,23 +86,28 @@ def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5):
     rc, out = ejecutar(pid, f'ping -c 3 -W 2 {R["router"]["ip_wan"]}')
     ok_wan = rep.registrar(f'{cliente} -> router remoto {R["router"]["nombre"]} '
                            f'({R["router"]["ip_wan"]})', rc == 0,
-                           f'RTT medio {_rtt(out)} ms' if rc == 0 else
+                           f'RTT medio {_rtt(out)}' if rc == 0 else
                            f'{_perdida(out):.0f}% de pérdida')
     if not ok_wan:
         rep.pista(f'¿La otra PC tiene levantada la sede {R["titulo"]}? '
                   'Revisa 4789/udp en ambos firewalls y corre sudo ./diagnostico.sh')
 
     # 3. Todos los hosts remotos
+    ok_hosts = True
     for h in R['hosts']:
         rc, out = ejecutar(pid, f'ping -c 3 -W 2 {h["ip"]}')
-        rep.registrar(f'{cliente} -> {h["nombre"]} ({h["ip"]})', rc == 0,
-                      f'RTT medio {_rtt(out)} ms, {_perdida(out):.0f}% pérdida')
+        ok_hosts = rep.registrar(f'{cliente} -> {h["nombre"]} ({h["ip"]})', rc == 0,
+                                 f'RTT medio {_rtt(out)}, {_perdida(out):.0f}% pérdida'
+                                 ) and ok_hosts
+    if ok_wan and not ok_hosts:
+        rep.pista(f'El router remoto responde pero su LAN no: revisa las rutas '
+                  f'({L["router"]["nombre"]} ip route / {R["router"]["nombre"]} ip route).')
 
     # 4. Paquete del tamaño exacto del MTU con DF (detecta problemas de MTU)
     tam = mtu - 28
     rc, out = ejecutar(pid, f'ping -c 2 -W 2 -M do -s {tam} {ip_srv}')
     if not rep.registrar(f'ping de {mtu} bytes sin fragmentar (DF) a {ip_srv}', rc == 0):
-        if ok_wan:
+        if ok_hosts:
             rep.pista('Los pings chicos pasan pero los grandes no: problema de MTU. '
                       'Las dos PCs deben usar el mismo MTU (mira el banner) '
                       'o fuerza uno menor con --mtu.')
@@ -134,7 +139,7 @@ def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5):
                else (datos or {}).get('error', out.strip()[-150:]))
     if not rep.registrar(f'iperf3 {cliente} -> {R["servidor_iperf"]} ({segundos_iperf}s)',
                          bool(mbps and mbps > 1), detalle):
-        if ok_wan:
+        if ok_hosts:
             rep.pista('Si el ping pasa pero iperf3 se cuelga casi siempre es MTU. '
                       f'¿Está corriendo "iperf3 -s" en {R["servidor_iperf"]}?')
 

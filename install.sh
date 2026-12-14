@@ -41,9 +41,9 @@ mininet_ok() { command -v mn >/dev/null && python3 -c 'import mininet.net' 2>/de
 
 info "Instalando Mininet"
 if mininet_ok; then
-  ok "Mininet ya está instalado ($(mn --version 2>/dev/null || echo '?'))"
+  ok "Mininet ya está instalado ($(mn --version 2>&1 | head -1))"
 elif apt-get install -y -q mininet && mininet_ok; then
-  ok "Mininet instalado desde apt ($(mn --version 2>/dev/null))"
+  ok "Mininet instalado desde apt ($(mn --version 2>&1 | head -1))"
 else
   aviso "El paquete apt de Mininet falló; instalo desde el repositorio oficial"
   mkdir -p "$MININET_SRC"
