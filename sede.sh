@@ -88,8 +88,13 @@ fi
 
 # Restos de una corrida anterior
 RESTOS="$(ovs-vsctl list-br 2>/dev/null | grep -xF -e "${SWITCHES// /$'\n'}" || true)"
-if [[ -n $RESTOS ]] || pgrep -f 'mininet:' >/dev/null; then
-  if pgrep -f 'topologia.py' >/dev/null; then
+# Una sede viva deja su PID en /run/sedes-wan/estado.json
+PID_VIVO="$(sed -n 's/^ *"pid": *\([0-9]*\).*/\1/p' /run/sedes-wan/estado.json 2>/dev/null || true)"
+if [[ -n $PID_VIVO ]] && ! grep -q 'topologia.py' "/proc/$PID_VIVO/cmdline" 2>/dev/null; then
+  PID_VIVO=""   # estado viejo de una corrida que murió
+fi
+if [[ -n $RESTOS || -n $PID_VIVO ]] || pgrep -f '^bash --norc --noediting -is mininet:' >/dev/null; then
+  if [[ -n $PID_VIVO ]]; then
     falla "Ya hay una sede corriendo en esta PC (cierra su CLI con 'exit' primero)."
     exit 1
   fi
