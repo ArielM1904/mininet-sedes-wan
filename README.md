@@ -144,6 +144,7 @@ Otros comandos útiles del CLI:
 | `hr1 ip addr`, `r-rio ip route` | ejecuta comandos dentro de un nodo |
 | `link r-rio s-wan down` / `up` | corta y restablece el enlace WAN |
 | `wan delay 50ms bw 10` | cambia el enlace WAN de esta PC en caliente (`wan delay 0 bw 0` lo quita) |
+| `web` | abre la interfaz web en el navegador (o muestra la URL si no puede) |
 | `estado` | vuelve a mostrar el resumen |
 | `verificar` | pruebas automáticas hacia la otra sede |
 

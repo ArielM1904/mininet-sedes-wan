@@ -18,6 +18,7 @@ import functools
 import ipaddress
 import logging
 import os
+import pwd
 import shutil
 import signal
 import subprocess
@@ -286,9 +287,43 @@ def banner(ctx):
           '    verificar [caida]          pruebas automáticas (caida: tumba el WAN y mide la web)',
           '    wan delay 50ms bw 10       cambia el enlace WAN de esta PC en caliente',
           f"    link {s['router']['nombre']} {cfg['wan']['switch']} down   (y luego up)",
+          '    web                        abre la interfaz web en el navegador',
           '    estado                     vuelve a mostrar este resumen',
           '    exit  (o Ctrl+C dos veces) sale y limpia todo', '']
     return '\n'.join(L)
+
+
+def abrir_navegador(url):
+    """Abre url con xdg-open como el usuario de escritorio (SUDO_USER), no como
+    root: los navegadores no abren como root y la sesión gráfica es del usuario.
+    Devuelve False si no hay usuario, xdg-open o sesión gráfica."""
+    usuario = os.environ.get('SUDO_USER')
+    runuser = shutil.which('runuser')
+    if not usuario or usuario == 'root' or not runuser or not shutil.which('xdg-open'):
+        return False
+    try:
+        uid = pwd.getpwnam(usuario).pw_uid
+    except KeyError:
+        return False
+    runtime = f'/run/user/{uid}'
+    if not os.path.isdir(runtime):
+        return False
+    env = {'HOME': pwd.getpwnam(usuario).pw_dir, 'USER': usuario,
+           'PATH': '/usr/local/bin:/usr/bin:/bin:/snap/bin',
+           'XDG_RUNTIME_DIR': runtime,
+           'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus',
+           'DISPLAY': os.environ.get('DISPLAY', ':0')}
+    wayland = os.environ.get('WAYLAND_DISPLAY', 'wayland-0')
+    if os.path.exists(os.path.join(runtime, wayland)):
+        env['WAYLAND_DISPLAY'] = wayland
+    try:
+        subprocess.Popen([runuser, '-u', usuario, '--', 'env', *[f'{k}={v}' for k, v in env.items()],
+                          'xdg-open', url],
+                         env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
 
 
 # ----------------------------------------------------------------------
@@ -335,6 +370,16 @@ class CLISede(CLI):
     def do_estado(self, _line):
         "Muestra el resumen de la sede (IPs, peer, MTU, enlace WAN)."
         output(banner(self.ctx) + '\n')
+
+    def do_web(self, _line):
+        """Abre la interfaz web en el navegador del usuario que corrió sudo.
+           Si no se puede abrir (sin escritorio, por SSH...), muestra la URL."""
+        url = self.ctx['urls_web'][0]
+        output(f'Interfaz web: {url}\n')
+        if abrir_navegador(url):
+            output('Abriendo en el navegador...\n')
+        else:
+            output('No se pudo abrir el navegador: copia la URL en el navegador.\n')
 
     def do_verificar(self, line):
         """Pruebas automáticas hacia la otra sede (incluye la interfaz web).
