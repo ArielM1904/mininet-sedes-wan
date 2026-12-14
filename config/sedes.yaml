@@ -22,6 +22,7 @@ web:                      # interfaz gráfica (servidor Flask dentro de Mininet)
   sede: riobamba          # sede donde vive el servidor
   nodo: srv-web           # host de Mininet que corre la app
   ip: 172.16.10.100       # IP de srv-web en la LAN de esa sede
+  dominio: www.sedes-wan.com  # nombre de srv-web (se pone en /etc/hosts mientras corre la sede)
   ip_gestion: 172.16.10.254   # IP del namespace raíz en s-rio (para el proxy)
   interfaz_gestion: gest0 # puerto interno de OVS que conecta la PC con s-rio
   puerto_publico: 8080    # http://<IP_PC_Riobamba>:8080 (proxy socat)

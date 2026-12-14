@@ -144,7 +144,7 @@ Otros comandos útiles del CLI:
 | `hr1 ip addr`, `r-rio ip route` | ejecuta comandos dentro de un nodo |
 | `link r-rio s-wan down` / `up` | corta y restablece el enlace WAN |
 | `wan delay 50ms bw 10` | cambia el enlace WAN de esta PC en caliente (`wan delay 0 bw 0` lo quita) |
-| `web` | abre la interfaz web en el navegador (o muestra la URL si no puede) |
+| `web [host]` | ping + HTTP a `www.sedes-wan.com` desde el host (por defecto hr1/hq1) y abre la página en un Firefox que corre **dentro** de ese host |
 | `estado` | vuelve a mostrar el resumen |
 | `verificar` | pruebas automáticas hacia la otra sede |
 
@@ -165,7 +165,24 @@ En la PC de **Riobamba** se levanta sola. Ábrela desde el navegador de **cualqu
 http://<IP_PC_Riobamba>:8080        (en la PC de Riobamba también: http://localhost:8080)
 ```
 
-El banner de `sede.sh` muestra la URL exacta. La página muestra:
+El banner de `sede.sh` muestra la URL exacta.
+
+**Por dominio, desde los hosts de Mininet.** Mientras corre la sede, `www.sedes-wan.com`
+(y `sedes-wan.com`) apunta a srv-web (172.16.10.100) en `/etc/hosts`; la línea lleva la marca
+`# SEDES-WAN` y se borra al salir. El dominio se cambia en `web.dominio` de `config/sedes.yaml`.
+En el CLI:
+
+```
+mininet-riobamba> web            # desde hr1: ping + HTTP y abre http://www.sedes-wan.com
+mininet-quito> web hq2           # desde hq2: la página llega por el túnel VXLAN
+```
+
+El navegador corre en el namespace de red del host (`nsenter --net`), con un perfil temporal
+propio, así que la página viaja por la topología igual que un `curl` desde ese host. Si no se
+puede abrir (sin escritorio, por SSH), `web` lo dice y muestra la URL para abrirla a mano.
+En la PC de Riobamba, `http://www.sedes-wan.com` también se abre desde el navegador normal.
+
+La página muestra:
 - el diagrama de las dos sedes: hosts, switches, routers, `srv-web`, enlace WAN y túnel VXLAN.
   Verde = arriba, rojo = caído, gris = sin datos;
 - el estado en vivo, que se refresca cada 2 s: el RTT entre r-rio y r-uio, el tráfico

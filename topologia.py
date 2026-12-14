@@ -18,7 +18,7 @@ import functools
 import ipaddress
 import logging
 import os
-import pwd
+import re
 import shutil
 import signal
 import subprocess
@@ -29,7 +29,7 @@ import urllib.request
 sys.dont_write_bytecode = True
 RAIZ_REPO = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, RAIZ_REPO)
-from lib import verificacion  # noqa: E402
+from lib import navegador, verificacion  # noqa: E402
 from lib.recolector import Recolector  # noqa: E402
 from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E402
                        cargar_config, detectar_underlay, guardar_estado,
@@ -276,6 +276,8 @@ def banner(ctx):
     else:
         L.append(f"  {B}Interfaz web:{F} {ctx['urls_web'][0]}   (servidor en la PC de "
                  f"{cfg['sedes'][web['sede']]['titulo']}; esta sede le envía su estado)")
+    L.append(f"    Dominio: http://{web['dominio']} -> {web['ip']} (en /etc/hosts; desde los hosts "
+             f"de Mininet{' y desde esta PC' if ctx['web_local'] else ''}). En el CLI: web [host]")
     s = cfg['sedes'][ctx['sedes'][0]]
     rem = cfg['sedes'][otra_sede(ctx['sedes'][0])]
     h, hr = s['hosts'][0]['nombre'], rem['hosts'][0]['ip']
@@ -287,43 +289,10 @@ def banner(ctx):
           '    verificar [caida]          pruebas automáticas (caida: tumba el WAN y mide la web)',
           '    wan delay 50ms bw 10       cambia el enlace WAN de esta PC en caliente',
           f"    link {s['router']['nombre']} {cfg['wan']['switch']} down   (y luego up)",
-          '    web                        abre la interfaz web en el navegador',
+          f"    web [host]                 abre http://{web['dominio']} en un navegador desde {h}",
           '    estado                     vuelve a mostrar este resumen',
           '    exit  (o Ctrl+C dos veces) sale y limpia todo', '']
     return '\n'.join(L)
-
-
-def abrir_navegador(url):
-    """Abre url con xdg-open como el usuario de escritorio (SUDO_USER), no como
-    root: los navegadores no abren como root y la sesión gráfica es del usuario.
-    Devuelve False si no hay usuario, xdg-open o sesión gráfica."""
-    usuario = os.environ.get('SUDO_USER')
-    runuser = shutil.which('runuser')
-    if not usuario or usuario == 'root' or not runuser or not shutil.which('xdg-open'):
-        return False
-    try:
-        uid = pwd.getpwnam(usuario).pw_uid
-    except KeyError:
-        return False
-    runtime = f'/run/user/{uid}'
-    if not os.path.isdir(runtime):
-        return False
-    env = {'HOME': pwd.getpwnam(usuario).pw_dir, 'USER': usuario,
-           'PATH': '/usr/local/bin:/usr/bin:/bin:/snap/bin',
-           'XDG_RUNTIME_DIR': runtime,
-           'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus',
-           'DISPLAY': os.environ.get('DISPLAY', ':0')}
-    wayland = os.environ.get('WAYLAND_DISPLAY', 'wayland-0')
-    if os.path.exists(os.path.join(runtime, wayland)):
-        env['WAYLAND_DISPLAY'] = wayland
-    try:
-        subprocess.Popen([runuser, '-u', usuario, '--', 'env', *[f'{k}={v}' for k, v in env.items()],
-                          'xdg-open', url],
-                         env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return False
-    return True
 
 
 # ----------------------------------------------------------------------
@@ -371,15 +340,47 @@ class CLISede(CLI):
         "Muestra el resumen de la sede (IPs, peer, MTU, enlace WAN)."
         output(banner(self.ctx) + '\n')
 
-    def do_web(self, _line):
-        """Abre la interfaz web en el navegador del usuario que corrió sudo.
-           Si no se puede abrir (sin escritorio, por SSH...), muestra la URL."""
-        url = self.ctx['urls_web'][0]
-        output(f'Interfaz web: {url}\n')
-        if abrir_navegador(url):
-            output('Abriendo en el navegador...\n')
+    def do_web(self, line):
+        """Prueba ping + HTTP hacia la interfaz web por su dominio y la abre en un
+           navegador que corre DENTRO de un host de Mininet (la página viaja por la topología).
+           Uso: web [host] [dominio]     ej.: web hr1 www.sedes-wan.com  |  web hq2
+           Por defecto: el primer host de esta sede y el dominio de config/sedes.yaml."""
+        cfg = self.ctx['cfg']
+        tok = line.split()
+        nombres = navegador.nombres_web(cfg)
+        limpio = [t.lower().removeprefix('http://').rstrip('/') for t in tok]
+        dom = next((t for t in limpio if t in nombres), nombres[0])
+        resto = [t for t, x in zip(tok, limpio) if x not in nombres]
+        if len(resto) > 1:
+            output('Uso: web [host] [dominio]\n')
+            return
+        nombre = resto[0] if resto else cfg['sedes'][self.ctx['sedes'][0]]['hosts'][0]['nombre']
+        if nombre not in self.mn:
+            output(f'No existe el host {nombre} en esta PC (dominios válidos: '
+                   f"{', '.join(nombres)}).\n")
+            return
+        h = self.mn.get(nombre)
+        url = f'http://{dom}/'
+        output(f"[{h.name}] -> {dom} ({cfg['web']['ip']}, {cfg['web']['nodo']})\n")
+        out = h.cmd(f'ping -c 3 -i 0.3 -W 1 {dom}')
+        m = re.search(r'(\d+) received', out)
+        rx = int(m.group(1)) if m else 0
+        rtt = re.search(r'= [\d.]+/([\d.]+)/', out)
+        output(f"  Ping    : {'OK' if rx else 'FALLA'} ({rx}/3"
+               f"{', rtt ' + rtt.group(1) + ' ms' if rtt else ''})\n")
+        codigo = h.cmd(f"curl -s -m 5 -o /dev/null -w '%{{http_code}}' {url}").strip()
+        if codigo != '200':
+            output(f'  HTTP    : sin respuesta ({codigo or "?"}). No se abre el navegador.\n')
+            if not self.ctx['web_local']:
+                output('  (¿está levantada la sede de Riobamba, que aloja srv-web?)\n')
+            return
+        output('  HTTP    : 200 OK\n')
+        nav, err = navegador.abrir(h, url)
+        if nav:
+            output(f'  Página  : {url} abierta en {nav}, desde {h.name}\n')
         else:
-            output('No se pudo abrir el navegador: copia la URL en el navegador.\n')
+            output(f'  Página  : {err}\n')
+            output(f"  Ábrela a mano en la PC: {self.ctx['urls_web'][0]}\n")
 
     def do_verificar(self, line):
         """Pruebas automáticas hacia la otra sede (incluye la interfaz web).
@@ -538,6 +539,7 @@ def main():
             agregar_sede(net, cfg, sede, sw_wan, shaping)
         net.build()
         net.start()
+        navegador.hosts_poner(cfg)
 
         paso(f'MTU {mtu} en todas las interfaces de Mininet')
         fijar_mtu(net, mtu)
@@ -598,6 +600,8 @@ def main():
         paso('Limpiando (interfaz web, iperf3, puerto VXLAN, Mininet)')
         if recolector:
             recolector.detener()
+        navegador.cerrar_todo()
+        navegador.hosts_quitar()
         detener_web(cfg, procesos_web)
         detener_iperf()
         if vxlan_creado or not demo:

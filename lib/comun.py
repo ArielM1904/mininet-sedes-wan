@@ -70,6 +70,11 @@ def _validar(cfg):
         ocupadas.add(cfg['sedes'][w['sede']]['router']['ip_lan'])
         if w['ip'] in ocupadas or w['ip_gestion'] in ocupadas or w['ip'] == w['ip_gestion']:
             raise ErrorConfig('web.ip / web.ip_gestion chocan con otra IP de la sede')
+        w.setdefault('dominio', 'www.sedes-wan.com')
+        w['dominio'] = str(w['dominio']).lower()
+        if not re.fullmatch(r'[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+',
+                            w['dominio']):
+            raise ErrorConfig(f"web.dominio '{w['dominio']}' no es un nombre de dominio válido")
         if w['nodo'] in nombres or len(w['nodo']) > 10:
             raise ErrorConfig(f"web.nodo '{w['nodo']}' repetido o muy largo")
         if cfg['wan']['switch'] in nombres:
