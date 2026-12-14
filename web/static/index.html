@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Práctica WAN Riobamba ↔ Quito</title>
+<link rel="stylesheet" href="/static/estilo.css">
+</head>
+<body>
+<header>
+  <h1>Práctica WAN · Riobamba ↔ Quito</h1>
+  <div id="cabecera-estado">
+    <span id="modo" class="pastilla">modo: —</span>
+    <span id="wan-global" class="pastilla sin-datos">WAN: —</span>
+    <span id="actualizado" class="tenue">conectando…</span>
+  </div>
+</header>
+
+<main>
+  <div id="panel-grafo">
+    <section id="grafo" aria-label="Diagrama de la topología"></section>
+    <div id="alertas" aria-live="polite"></div>
+  </div>
+  <aside>
+    <div class="tarjeta" id="tarjeta-riobamba"></div>
+    <div class="tarjeta" id="tarjeta-quito"></div>
+    <div class="tarjeta leyenda">
+      <h3>Leyenda</h3>
+      <p><span class="punto arriba"></span> arriba &nbsp; <span class="punto abajo"></span> caído
+         &nbsp; <span class="punto sin-datos"></span> sin datos</p>
+      <p class="tenue">Se actualiza cada 2 s. Prueba en el CLI: <code>link r-rio s-wan down</code>
+        o <code>hr1 iperf3 -c 172.16.20.10 -t 20</code>.</p>
+      <p class="tenue">API: <a href="/api/estado">/api/estado</a></p>
+    </div>
+  </aside>
+</main>
+
+<script src="/static/vendor/cytoscape.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

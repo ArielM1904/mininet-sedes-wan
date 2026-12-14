@@ -23,10 +23,13 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+RAIZ_REPO = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, RAIZ_REPO)
 from lib import verificacion  # noqa: E402
+from lib.recolector import Recolector  # noqa: E402
 from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E402
                        cargar_config, detectar_underlay, guardar_estado,
                        normalizar_delay, otra_sede, prefijo)
@@ -85,6 +88,11 @@ def agregar_sede(net, cfg, sede, sw_wan, shaping):
         host = net.addHost(h['nombre'], ip=f"{h['ip']}/{plen}",
                            defaultRoute=f"via {rt['ip_lan']}")
         net.addLink(host, sw)
+    web = cfg['web']
+    if web['sede'] == sede:
+        srv = net.addHost(web['nodo'], ip=f"{web['ip']}/{plen}",
+                          defaultRoute=f"via {rt['ip_lan']}")
+        net.addLink(srv, sw)
     # Enlace WAN con TCLink: el modelado (bw/delay) se aplica a la salida del
     # router, así cada sentido tiene exactamente `delay` y `bw` (RTT = 2*delay),
     # igual en modo demo que en modo distribuido.
@@ -137,6 +145,72 @@ def iniciar_iperf(net, cfg, sedes):
         net.get(nombre).cmd(f'iperf3 -s -D --pidfile {DIR_ESTADO}/iperf-{nombre}.pid')
 
 
+# ----------------------------------------------------------------------
+# Servidor web (srv-web) + acceso desde la red física
+# ----------------------------------------------------------------------
+def iniciar_web(net, cfg, mtu):
+    """Arranca Flask en srv-web, conecta la PC a la LAN con una IP de gestión
+    y publica srv-web en <puerto_publico> de la PC con socat.
+    Devuelve (proceso_flask, proceso_socat)."""
+    w = cfg['web']
+    s = cfg['sedes'][w['sede']]
+    sw = s['switch']['nombre']
+    srv = net.get(w['nodo'])
+    log = open(os.path.join(DIR_ESTADO, 'web.log'), 'w')
+    flask = srv.popen(['python3', os.path.join(RAIZ_REPO, 'web', 'app.py'),
+                       '--config', cfg['_ruta'], '--puerto', '80'],
+                      stdout=log, stderr=subprocess.STDOUT)
+
+    # Namespace raíz <-> s-rio: puerto interno de OVS con IP de gestión.
+    # Solo agrega la ruta conectada de la LAN: el gateway de los hosts sigue siendo el router.
+    gest = w['interfaz_gestion']
+    subprocess.run(['ovs-vsctl', '--may-exist', 'add-port', sw, gest, '--', 'set',
+                    'interface', gest, 'type=internal'], check=True)
+    for cmd in (['ip', 'addr', 'replace', f"{w['ip_gestion']}/{prefijo(s['lan'])}", 'dev', gest],
+                ['ip', 'link', 'set', gest, 'mtu', str(mtu), 'up']):
+        subprocess.run(cmd, check=True)
+
+    socat = subprocess.Popen(['socat', f"TCP-LISTEN:{w['puerto_publico']},fork,reuseaddr",
+                              f"TCP:{w['ip']}:80"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Esperar a que Flask responda a través del proxy
+    for _ in range(40):
+        if flask.poll() is not None:
+            raise RuntimeError('la app web terminó al arrancar; mira /run/sedes-wan/web.log')
+        if socat.poll() is not None:
+            raise RuntimeError(f"socat no pudo abrir el puerto {w['puerto_publico']} "
+                               '(¿ya está en uso?)')
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{w['puerto_publico']}/api/estado", timeout=1) as r:
+                if r.status == 200:
+                    return flask, socat
+        except OSError:
+            pass
+        time.sleep(0.25)
+    raise RuntimeError('la interfaz web no respondió en 10 s; mira /run/sedes-wan/web.log')
+
+
+def detener_web(cfg, procesos):
+    for p in procesos:
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    subprocess.run(['ovs-vsctl', '--if-exists', 'del-port',
+                    cfg['web']['interfaz_gestion']], capture_output=True)
+
+
+def ip_principal():
+    """IP de la PC hacia afuera (para mostrar la URL de la interfaz)."""
+    try:
+        return detectar_underlay('1.1.1.1')['src']
+    except RuntimeError:
+        return None
+
+
 def detener_iperf():
     if not os.path.isdir(DIR_ESTADO):
         return
@@ -187,17 +261,29 @@ def banner(ctx):
         L.append(f"  {B}{s['titulo']}{F}: LAN {s['lan']} switch {s['switch']['nombre']}")
         L.append(f"    router {r['nombre']}: LAN {r['ip_lan']}  WAN {r['ip_wan']}  "
                  f"ruta {rem['lan']} via {rem['router']['ip_wan']}")
-        L.append('    hosts: ' + ', '.join(f"{h['nombre']} {h['ip']}" for h in s['hosts']))
+        hosts = [f"{h['nombre']} {h['ip']}" for h in s['hosts']]
+        if cfg['web']['sede'] == sede:
+            hosts.append(f"{cfg['web']['nodo']} {cfg['web']['ip']} (web)")
+        L.append('    hosts: ' + ', '.join(hosts))
     if ctx.get('estado_remoto'):
         L.append(f"  Sede remota: {ctx['estado_remoto']}")
+    web = cfg['web']
+    L.append('')
+    if ctx['web_local']:
+        L.append(f"  {B}Interfaz web:{F} {'  o  '.join(ctx['urls_web'])}")
+        L.append('    (sin contraseña; ábrela también desde la otra PC con la IP de esta)')
+    else:
+        L.append(f"  {B}Interfaz web:{F} {ctx['urls_web'][0]}   (servidor en la PC de "
+                 f"{cfg['sedes'][web['sede']]['titulo']}; esta sede le envía su estado)")
     s = cfg['sedes'][ctx['sedes'][0]]
     rem = cfg['sedes'][otra_sede(ctx['sedes'][0])]
     h, hr = s['hosts'][0]['nombre'], rem['hosts'][0]['ip']
     L += ['', f'{B}  Comandos sugeridos en el CLI:{F}',
+          f"    {h} curl -s http://{web['ip']} | head -5",
           f'    {h} ping -c 3 {hr}',
           f'    {h} traceroute -n {hr}',
           f'    {h} iperf3 -c {hr} -t 10',
-          '    verificar                  pruebas automáticas (pasa/falla)',
+          '    verificar [caida]          pruebas automáticas (caida: tumba el WAN y mide la web)',
           '    wan delay 50ms bw 10       cambia el enlace WAN de esta PC en caliente',
           f"    link {s['router']['nombre']} {cfg['wan']['switch']} down   (y luego up)",
           '    estado                     vuelve a mostrar este resumen',
@@ -251,16 +337,21 @@ class CLISede(CLI):
         output(banner(self.ctx) + '\n')
 
     def do_verificar(self, line):
-        """Pruebas automáticas hacia la otra sede.
-           Uso: verificar [riobamba|quito]"""
-        origenes = line.split() or self.ctx['sedes']
+        """Pruebas automáticas hacia la otra sede (incluye la interfaz web).
+           Uso: verificar [riobamba|quito] [caida]
+           'caida' además tumba el enlace WAN unos segundos y mide cuánto tarda
+           la interfaz web en marcarlo caído."""
+        tok = line.split()
+        caida = 'caida' in tok
+        origenes = [t for t in tok if t != 'caida'] or self.ctx['sedes']
         pids = {h.name: h.pid for h in self.mn.hosts}
         for desde in origenes:
             if desde not in self.ctx['sedes']:
                 output(f'La sede {desde} no corre en esta PC.\n')
                 continue
             verificacion.verificar(self.ctx['cfg'], pids, desde, self.ctx['mtu'],
-                                   imprimir=lambda s: output(s + '\n'))
+                                   imprimir=lambda s: output(s + '\n'),
+                                   url_web=self.ctx['url_api'], probar_caida=caida)
 
     def do_wan(self, line):
         """Cambia el enlace WAN de esta PC en caliente.
@@ -298,6 +389,8 @@ def parse_args():
     ap = argparse.ArgumentParser(description='Topología Riobamba <-> Quito')
     ap.add_argument('--sede', required=True, choices=list(SEDES) + ['demo'])
     ap.add_argument('--peer', help='IP de la otra PC (obligatoria salvo en demo)')
+    ap.add_argument('--web-server', metavar='IP',
+                    help='(quito) IP de la PC con la interfaz web; por defecto --peer')
     ap.add_argument('--controller', metavar='IP:PUERTO',
                     help='controlador OpenFlow remoto (Ryu/ONOS); por defecto ninguno')
     ap.add_argument('--bw', type=float, help='Mbps del enlace WAN (0 = sin límite)')
@@ -305,7 +398,7 @@ def parse_args():
     ap.add_argument('--mtu', type=int, help='forzar MTU de Mininet (por defecto automático)')
     ap.add_argument('--config', help='archivo de configuración (config/sedes.yaml)')
     ap.add_argument('--autoprueba', action='store_true',
-                    help='en vez de abrir el CLI: pingall + verificar y salir')
+                    help='en vez de abrir el CLI: pingall + verificar (+caída WAN) y salir')
     ap.add_argument('--verbose', action='store_true', help='log detallado de Mininet')
     return ap.parse_args()
 
@@ -367,14 +460,28 @@ def main():
     lg.addFilter(SinAvisoHtb())
     os.makedirs(DIR_ESTADO, exist_ok=True)
     shaping = {'bw': bw, 'delay': delay}
+    w = cfg['web']
+    web_local = w['sede'] in sedes
+    if web_local:
+        # La sede local aloja srv-web: el recolector le habla directo por la LAN
+        ip_pc = underlay['src'] if underlay else ip_principal()
+        urls_web = [f"http://{ip}:{w['puerto_publico']}" for ip in (ip_pc, 'localhost') if ip]
+        url_api = f"http://127.0.0.1:{w['puerto_publico']}"
+        url_recolector = f"http://{w['ip']}"
+    else:
+        servidor = args.web_server or args.peer
+        urls_web = [f"http://{servidor}:{w['puerto_publico']}"]
+        url_api = url_recolector = urls_web[0]
     ctx = dict(cfg=cfg, demo=demo, sedes=sedes, peer=args.peer, underlay=underlay,
                mtu=mtu, mtu_manual=bool(args.mtu), bw=bw, delay=delay,
-               controller=args.controller,
+               controller=args.controller, web_local=web_local, urls_web=urls_web,
+               url_api=url_api,
                prompt=f"mininet-{'demo' if demo else args.sede}> ")
 
     net = Mininet(topo=None, build=False, switch=cls_switch, controller=None,
                   autoSetMacs=False)
     vxlan_creado = False
+    procesos_web, recolector = [], None
     codigo = 0
     try:
         paso('Construyendo la topología' + (' (demo)' if demo else f' de {args.sede}'))
@@ -399,6 +506,14 @@ def main():
             vxlan_creado = True
 
         iniciar_iperf(net, cfg, sedes)
+        if web_local:
+            paso(f"Interfaz web en {w['nodo']} ({w['ip']}) publicada en el puerto "
+                 f"{w['puerto_publico']} de esta PC")
+            procesos_web = list(iniciar_web(net, cfg, mtu))
+        recolector = Recolector(net, cfg, sedes, 'demo' if demo else 'distribuido',
+                                url_recolector, peer=args.peer, mtu=mtu,
+                                proceso_web=procesos_web[0] if procesos_web else None)
+        recolector.start()
         guardar_estado({
             'modo': 'demo' if demo else 'distribuido', 'sedes_locales': sedes,
             'peer': args.peer, 'underlay': underlay, 'mtu': mtu, 'bw': bw,
@@ -407,6 +522,7 @@ def main():
             'vni': cfg['vxlan']['vni'], 'puerto_udp': cfg['vxlan']['puerto_udp'],
             'nodos': {h.name: h.pid for h in net.hosts},
             'routers': {s: cfg['sedes'][s]['router']['nombre'] for s in sedes},
+            'web_url': url_api, 'web_urls': urls_web, 'web_local': web_local,
         })
 
         if not demo:
@@ -419,8 +535,10 @@ def main():
             ok = perdida == 0
             print(f"pingall: {'PASA' if ok else 'FALLA'} ({perdida}% de pérdida)")
             pids = {h.name: h.pid for h in net.hosts}
+            time.sleep(cfg['web'].get('intervalo_s', 2) + 1)   # primer reporte de cada sede
             for sede in sedes:
-                ok = verificacion.verificar(cfg, pids, sede, mtu) and ok
+                ok = verificacion.verificar(cfg, pids, sede, mtu, url_web=url_api,
+                                            probar_caida=(sede == sedes[0])) and ok
             codigo = 0 if ok else 1
         else:
             CLISede(net, ctx)
@@ -431,7 +549,10 @@ def main():
         print(f'Error: {e}', file=sys.stderr)
         codigo = 1
     finally:
-        paso('Limpiando (iperf3, puerto VXLAN, Mininet)')
+        paso('Limpiando (interfaz web, iperf3, puerto VXLAN, Mininet)')
+        if recolector:
+            recolector.detener()
+        detener_web(cfg, procesos_web)
         detener_iperf()
         if vxlan_creado or not demo:
             quitar_vxlan(cfg)

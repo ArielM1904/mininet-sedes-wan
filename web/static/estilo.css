@@ -1,0 +1,39 @@
+:root {
+  --fondo: #f6f7f9; --tarjeta: #ffffff; --texto: #1d2430; --tenue: #6b7480; --borde: #dde1e6;
+  --arriba: #1f9d55; --abajo: #d64545; --sin-datos: #9aa3ad;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+       background: var(--fondo); color: var(--texto); }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+         gap: .5rem; padding: .8rem 1.2rem; background: var(--tarjeta);
+         border-bottom: 1px solid var(--borde); }
+h1 { font-size: 1.15rem; margin: 0; }
+h3 { margin: 0 0 .5rem; font-size: 1rem; }
+#cabecera-estado { display: flex; gap: .6rem; align-items: center; }
+.pastilla { padding: .2rem .65rem; border-radius: 999px; font-size: .85rem; font-weight: 600;
+            background: #e9ecf0; }
+.pastilla.arriba { background: #dcf3e5; color: #116b38; }
+.pastilla.abajo, .pastilla.caido { background: #fbe0e0; color: #9b2020; }
+.pastilla.sin-datos, .pastilla.desconocido { background: #e9ecf0; color: var(--tenue); }
+.tenue { color: var(--tenue); font-size: .85rem; }
+#panel-grafo { position: relative; min-width: 0; }
+#alertas { position: absolute; top: .7rem; left: .7rem; right: .7rem; display: flex;
+           flex-direction: column; gap: .4rem; pointer-events: none; }
+#alertas div { padding: .55rem .9rem; border-radius: 6px; background: #fbe0e0;
+               color: #7d1717; font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 1rem; padding: 1rem 1.2rem; }
+#grafo { background: var(--tarjeta); border: 1px solid var(--borde); border-radius: 8px;
+         height: calc(100vh - 140px); min-height: 460px; }
+aside { display: flex; flex-direction: column; gap: 1rem; }
+.tarjeta { background: var(--tarjeta); border: 1px solid var(--borde); border-radius: 8px;
+           padding: .9rem 1rem; font-size: .9rem; }
+.tarjeta table { width: 100%; border-collapse: collapse; }
+.tarjeta td { padding: .15rem 0; vertical-align: top; }
+.tarjeta td:first-child { color: var(--tenue); width: 45%; }
+.tarjeta .num { font-variant-numeric: tabular-nums; }
+.punto { display: inline-block; width: .7rem; height: .7rem; border-radius: 50%; vertical-align: middle; }
+.punto.arriba { background: var(--arriba); } .punto.abajo { background: var(--abajo); }
+.punto.sin-datos { background: var(--sin-datos); }
+code { background: #eef0f3; padding: 0 .25rem; border-radius: 3px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } #grafo { height: 60vh; } }

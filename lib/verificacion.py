@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.comun import cargar_config, leer_estado, otra_sede  # noqa: E402
@@ -61,7 +62,13 @@ class Reporte:
         self.imprimir(_color(f'          ↳ {texto}', AMARILLO))
 
 
-def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5):
+def _api(url, timeout=3):
+    with urllib.request.urlopen(f'{url}/api/estado', timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5, url_web=None,
+              probar_caida=False):
     """Corre todas las pruebas desde la sede `desde` hacia la otra.
 
     Devuelve True si todo pasó.
@@ -143,6 +150,34 @@ def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5):
             rep.pista('Si el ping pasa pero iperf3 se cuelga casi siempre es MTU. '
                       f'¿Está corriendo "iperf3 -s" en {R["servidor_iperf"]}?')
 
+    # 7. Servidor web dentro de Mininet (srv-web), pedido desde un host
+    web = cfg['web']
+    via = ' a través del túnel' if web['sede'] != desde else ''
+    rc, out = ejecutar(pid, f"curl -s -m 5 -o /dev/null -w '%{{http_code}}' http://{web['ip']}/")
+    if not rep.registrar(f"{cliente} curl http://{web['ip']} ({web['nodo']}){via}",
+                         out.strip() == '200', f'HTTP {out.strip() or "sin respuesta"}'):
+        rep.pista(f"¿Está levantada la sede {cfg['sedes'][web['sede']]['titulo']}? "
+                  'Revisa /run/sedes-wan/web.log en esa PC.')
+
+    # 8. API JSON con las dos sedes (desde la PC, por la red física / proxy)
+    if url_web:
+        try:
+            d = _api(url_web)
+            conectadas = [s for s, i in d['sedes'].items() if i['conectada']]
+            ok = set(d['sedes']) == {'riobamba', 'quito'} and len(conectadas) == 2
+            detalle = (f"modo {d['modo']}, conectadas: {', '.join(conectadas) or 'ninguna'}, "
+                       f"WAN {d['resumen']['wan']}")
+        except (OSError, ValueError, KeyError) as e:
+            ok, detalle = False, f'{type(e).__name__}: {e}'
+        if not rep.registrar(f'GET {url_web}/api/estado con las dos sedes reportando',
+                             ok, detalle):
+            rep.pista('Si falta una sede: su sede.sh no está corriendo o no llega al '
+                      f"puerto {web['puerto_publico']}/tcp de la PC con la interfaz web.")
+
+        # 9. (opcional) tumbar el WAN y medir cuánto tarda la interfaz en marcarlo
+        if probar_caida:
+            _prueba_caida(cfg, pids, desde, url_web, rep)
+
     total, buenos = len(rep.resultados), sum(ok for _, ok in rep.resultados)
     resumen = f'RESULTADO {L["titulo"]} -> {R["titulo"]}: {buenos}/{total} pruebas pasaron'
     if retardo:
@@ -151,11 +186,66 @@ def verificar(cfg, pids, desde, mtu, imprimir=print, segundos_iperf=5):
     return buenos == total
 
 
+def _prueba_caida(cfg, pids, sede, url_web, rep, limite_s=5.0):
+    """Baja la interfaz WAN del router local, mide cuándo la API lo marca
+    caído y la vuelve a subir (restaurando la ruta estática)."""
+    s, r = cfg['sedes'][sede], cfg['sedes'][otra_sede(sede)]
+    router = s['router']['nombre']
+    intf = f'{router}-eth1'
+    pid_r = pids[router]
+    try:
+        inicial = _api(url_web)['resumen']['wan']
+    except (OSError, ValueError, KeyError) as e:
+        inicial = f'error ({e})'
+    if inicial != 'arriba':
+        rep.registrar('interfaz web marca el WAN caído', False,
+                      f'antes de la prueba el WAN ya figura como "{inicial}"')
+        return
+    ejecutar(pid_r, f'ip link set {intf} down')
+    t0, t_caido, refresco = time.time(), None, 2
+    try:
+        while time.time() - t0 < 12:
+            try:
+                d = _api(url_web, timeout=1)
+                refresco = d.get('refresco_s', 2)
+                if d['resumen']['wan'] == 'caido':
+                    t_caido = time.time() - t0
+                    break
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.25)
+    finally:
+        ejecutar(pid_r, f'ip link set {intf} up')
+        ejecutar(pid_r, f"ip route replace {r['lan']} via {r['router']['ip_wan']}")
+    if t_caido is None:
+        rep.registrar(f'interfaz web marca el WAN caído (link {router} down)', False,
+                      'no lo marcó en 12 s')
+        return
+    peor = t_caido + refresco          # + lo que tarda el navegador en refrescar
+    rep.registrar(f'interfaz web marca el WAN caído en <= {limite_s:.0f} s', peor <= limite_s,
+                  f'API {t_caido:.1f} s + refresco del navegador {refresco} s = {peor:.1f} s')
+    # esperar a que vuelva (informativo; no cuenta como prueba)
+    t1 = time.time()
+    while time.time() - t1 < 15:
+        try:
+            if _api(url_web, timeout=1)['resumen']['wan'] == 'arriba':
+                rep.imprimir(f'          (el WAN volvió a "arriba" en la web tras '
+                             f'{time.time() - t1:.1f} s)')
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(0.5)
+
+
 def main():
     ap = argparse.ArgumentParser(description='Verifica la conectividad entre sedes.')
     ap.add_argument('--desde', choices=['riobamba', 'quito'],
                     help='sede de origen (por defecto la sede local; en demo, ambas)')
     ap.add_argument('--segundos', type=int, default=5, help='duración de iperf3')
+    ap.add_argument('--caida', action='store_true',
+                    help='además tumba el WAN unos segundos y mide la reacción de la web')
+    ap.add_argument('--web', metavar='URL',
+                    help='URL de la interfaz web (por defecto la de la sede en ejecución)')
     args = ap.parse_args()
 
     estado = leer_estado()
@@ -171,7 +261,9 @@ def main():
         if desde not in estado['sedes_locales']:
             print(f'La sede {desde} no corre en esta PC.', file=sys.stderr)
             return 2
-        ok = verificar(cfg, pids, desde, estado['mtu'], segundos_iperf=args.segundos) and ok
+        ok = verificar(cfg, pids, desde, estado['mtu'], segundos_iperf=args.segundos,
+                       url_web=args.web or estado.get('web_url'),
+                       probar_caida=args.caida) and ok
     return 0 if ok else 1
 
 

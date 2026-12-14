@@ -18,6 +18,8 @@ uso() {
 Uso: sudo $0 <riobamba|quito|demo> [--peer IP] [opciones]
 
   --peer IP              IP de la OTRA PC (LAN del laboratorio o IP de la VPN)
+  --web-server IP        (solo quito) IP de la PC de Riobamba con la interfaz web.
+                         Por defecto, la misma de --peer
   --controller IP:PUERTO controlador OpenFlow remoto (Ryu/ONOS). Por defecto: ninguno
   --bw N                 ancho de banda WAN en Mbps (por defecto el de config/sedes.yaml)
   --delay Xms            retardo WAN por sentido (por defecto el de config/sedes.yaml)
@@ -33,10 +35,11 @@ EOF
 SEDE="$1"; shift
 case "$SEDE" in riobamba|quito|demo) ;; -h|--help) uso 0 ;; *) uso 1 ;; esac
 
-PEER=""; FORZAR=0; SI=0; PY_ARGS=()
+PEER=""; WEB_SERVER=""; FORZAR=0; SI=0; PY_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --peer)       PEER="${2:-}"; shift 2 ;;
+    --web-server) WEB_SERVER="${2:-}"; shift 2 ;;
     --controller) [[ ${2:-} =~ ^[0-9.]+(:[0-9]+)?$ ]] || morir "--controller espera IP:PUERTO"
                   PY_ARGS+=(--controller "$2"); shift 2 ;;
     --bw|--delay|--mtu) [[ -n ${2:-} ]] || morir "$1 necesita un valor"
@@ -52,6 +55,28 @@ done
 requiere_root "$SEDE" "$@"
 
 preguntar() { (( SI )) && return 0; confirmar "$1"; }
+
+UFW_ACTIVO=0
+if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+  UFW_ACTIVO=1
+fi
+
+# revisar_ufw PUERTO/PROTO "para qué"  -> ofrece abrirlo si ufw lo bloquea
+revisar_ufw() {
+  local regla="$1" motivo="$2" puerto="${1%/*}" proto="${1#*/}"
+  if (( ! UFW_ACTIVO )); then
+    ok "ufw inactivo (no bloquea $regla)"
+  elif LC_ALL=C ufw status | grep -Eq "^${puerto}(/${proto})?[[:space:]]+ALLOW"; then
+    ok "ufw activo y permite $regla"
+  else
+    aviso "ufw está activo y no permite $regla ($motivo)"
+    if preguntar "Abrir $regla en ufw (ufw allow $regla)"; then
+      ufw allow "$regla" >/dev/null && ok "$regla abierto en ufw"
+    else
+      falla "$regla sigue cerrado"; ERRORES=$((ERRORES + 1))
+    fi
+  fi
+}
 
 # ---------------------------------------------------------------------
 # Preflight
@@ -141,19 +166,29 @@ if [[ $SEDE != demo ]]; then
   OTROS="$(ip -d -o link show type vxlan 2>/dev/null | grep "dstport $PUERTO_UDP" | awk -F': ' '{print $2}' | grep -v "^vxlan_sys_$PUERTO_UDP" || true)"
   [[ -z $OTROS ]] || aviso "Otra interfaz VXLAN usa el puerto $PUERTO_UDP: $OTROS (puede chocar con OVS)"
 
-  if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
-    if LC_ALL=C ufw status | grep -Eq "^${PUERTO_UDP}(/udp)?[[:space:]]+ALLOW"; then
-      ok "ufw activo y permite ${PUERTO_UDP}/udp"
-    else
-      aviso "ufw está activo y no permite ${PUERTO_UDP}/udp (el túnel no recibiría tráfico)"
-      if preguntar "Abrir ${PUERTO_UDP}/udp en ufw (ufw allow ${PUERTO_UDP}/udp)"; then
-        ufw allow "${PUERTO_UDP}/udp" >/dev/null && ok "${PUERTO_UDP}/udp abierto en ufw"
-      else
-        falla "${PUERTO_UDP}/udp sigue cerrado"; ERRORES=$((ERRORES + 1))
-      fi
-    fi
+  revisar_ufw "${PUERTO_UDP}/udp" "el túnel VXLAN no recibiría tráfico"
+fi
+
+# Interfaz web: la sede que la aloja publica el puerto; la otra solo le envía datos
+python3 -c 'import flask' 2>/dev/null || { falla "Falta python3-flask: corre sudo ./install.sh"; exit 1; }
+if [[ $SEDE == demo || $SEDE == "$SEDE_WEB" ]]; then
+  command -v socat >/dev/null || { falla "Falta socat: corre sudo ./install.sh"; exit 1; }
+  if ss -Hltn "sport = :$PUERTO_WEB" 2>/dev/null | grep -q .; then
+    falla "El puerto $PUERTO_WEB/tcp ya está en uso en esta PC ($(ss -Hltnp "sport = :$PUERTO_WEB" | sed -n 's/.*users:((\("[^"]*"\).*/\1/p' | head -1))."
+    echo "         Libéralo o cambia web.puerto_publico en config/sedes.yaml (en las dos PCs)."
+    ERRORES=$((ERRORES + 1))
   else
-    ok "ufw inactivo (no bloquea ${PUERTO_UDP}/udp)"
+    ok "Puerto $PUERTO_WEB/tcp libre para la interfaz web"
+  fi
+  revisar_ufw "${PUERTO_WEB}/tcp" "la otra PC no podría ver la interfaz ni enviarle su estado"
+else
+  WEB_SERVER="${WEB_SERVER:-$PEER}"
+  es_ipv4 "$WEB_SERVER" || morir "--web-server '$WEB_SERVER' no es una IPv4 válida"
+  PY_ARGS+=(--web-server "$WEB_SERVER")
+  if command -v curl >/dev/null && curl -s -m 3 -o /dev/null "http://$WEB_SERVER:$PUERTO_WEB/api/estado"; then
+    ok "Interfaz web alcanzable en http://$WEB_SERVER:$PUERTO_WEB"
+  else
+    aviso "Aún no responde http://$WEB_SERVER:$PUERTO_WEB (normal si la otra sede no está levantada)"
   fi
 fi
 
@@ -171,9 +206,12 @@ limpiar() {
   info "Limpieza final"
   ovs-vsctl --if-exists del-port "$SW_WAN" "$PUERTO_VX" 2>/dev/null || true
   pkill -f 'iperf3 -s -D --pidfile /run/sedes-wan/' 2>/dev/null || true
+  pkill -f "^socat TCP-LISTEN:${PUERTO_WEB},fork" 2>/dev/null || true
+  pkill -f "^python3 $DIR/web/app.py" 2>/dev/null || true
+  ovs-vsctl --if-exists del-port "$GEST_IF" 2>/dev/null || true
   mn -c >/dev/null 2>&1 || true
   rm -rf /run/sedes-wan
-  ok "Puerto VXLAN eliminado y Mininet limpio (mn -c)"
+  ok "Interfaz web y puerto VXLAN eliminados, Mininet limpio (mn -c)"
   exit "$rc"
 }
 trap limpiar EXIT

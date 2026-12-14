@@ -27,7 +27,7 @@ apt-get update -q
 info "Instalando paquetes base"
 apt-get install -y -q \
   openvswitch-switch iperf3 tcpdump traceroute iputils-ping iputils-arping \
-  iproute2 net-tools ethtool psmisc git make python3 python3-yaml python3-pip \
+  iproute2 net-tools ethtool psmisc git make python3 python3-yaml python3-flask python3-pip curl \
   python3-setuptools socat util-linux
 
 # netem/htb (los usa TCLink): en algunos kernels vienen en modules-extra

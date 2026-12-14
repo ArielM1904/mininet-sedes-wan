@@ -59,6 +59,19 @@ def _validar(cfg):
                 nombres.add(n)
             if s['servidor_iperf'] not in [h['nombre'] for h in s['hosts']]:
                 raise ErrorConfig(f"{sede}: servidor_iperf no es uno de sus hosts")
+        w = cfg['web']
+        if w['sede'] not in SEDES:
+            raise ErrorConfig('web.sede debe ser riobamba o quito')
+        lan_web = ipaddress.ip_network(cfg['sedes'][w['sede']]['lan'])
+        for k in ('ip', 'ip_gestion'):
+            if ipaddress.ip_address(w[k]) not in lan_web:
+                raise ErrorConfig(f'web.{k} {w[k]} no está en {lan_web}')
+        ocupadas = {h['ip'] for h in cfg['sedes'][w['sede']]['hosts']}
+        ocupadas.add(cfg['sedes'][w['sede']]['router']['ip_lan'])
+        if w['ip'] in ocupadas or w['ip_gestion'] in ocupadas or w['ip'] == w['ip_gestion']:
+            raise ErrorConfig('web.ip / web.ip_gestion chocan con otra IP de la sede')
+        if w['nodo'] in nombres or len(w['nodo']) > 10:
+            raise ErrorConfig(f"web.nodo '{w['nodo']}' repetido o muy largo")
         if cfg['wan']['switch'] in nombres:
             raise ErrorConfig('el switch WAN no puede llamarse igual que otro nodo')
         a, b = (ipaddress.ip_network(cfg['sedes'][x]['lan']) for x in SEDES)
@@ -184,6 +197,8 @@ if __name__ == '__main__':
     if sys.argv[1] == 'valores':
         switches = [cfg['wan']['switch']] + [cfg['sedes'][s]['switch']['nombre'] for s in SEDES]
         for k, v in {'SW_WAN': cfg['wan']['switch'], 'PUERTO_VX': cfg['vxlan']['puerto_ovs'],
+                     'PUERTO_WEB': cfg['web']['puerto_publico'], 'SEDE_WEB': cfg['web']['sede'],
+                     'GEST_IF': cfg['web']['interfaz_gestion'],
                      'PUERTO_UDP': cfg['vxlan']['puerto_udp'],
                      'OVERHEAD': cfg['vxlan']['overhead_bytes'],
                      'SWITCHES': ' '.join(switches)}.items():
