@@ -1,0 +1,44 @@
+# =====================================================================
+#  Configuración ÚNICA de la práctica Riobamba <-> Quito.
+#  Cambia aquí direcciones, nombres, VNI, ancho de banda y retardo.
+#  El MISMO archivo debe estar en las dos PCs (si cambias algo en una,
+#  cámbialo igual en la otra; sobre todo el VNI y las IPs de la WAN).
+# =====================================================================
+
+vxlan:
+  vni: 1020               # identificador del túnel; debe coincidir en ambas PCs
+  puerto_udp: 4789        # puerto estándar de VXLAN (abrir en el firewall)
+  overhead_bytes: 50      # cabeceras que agrega VXLAN sobre IPv4
+  puerto_ovs: vx0         # nombre del puerto VXLAN dentro del switch WAN
+
+wan:
+  switch: s-wan           # switch WAN de cada sede (en cada PC)
+  red: 172.16.255.0/30    # enlace punto a punto entre routers
+  bw_mbps: 100            # ancho de banda del enlace WAN (Mbps)
+  delay: 5ms              # retardo por sentido (RTT esperado ~ 2 x delay)
+  mtu_demo: 1450          # MTU usado en modo demo (no hay underlay real)
+
+sedes:
+  riobamba:
+    titulo: RIOBAMBA
+    lan: 172.16.10.0/24
+    switch: { nombre: s-rio, dpid: "0000000000001001" }
+    dpid_switch_wan: "00000000000010ff"
+    router: { nombre: r-rio, ip_lan: 172.16.10.1, ip_wan: 172.16.255.1 }
+    hosts:
+      - { nombre: hr1, ip: 172.16.10.10 }
+      - { nombre: hr2, ip: 172.16.10.11 }
+      - { nombre: hr3, ip: 172.16.10.12 }
+    servidor_iperf: hr1   # host donde queda corriendo "iperf3 -s"
+
+  quito:
+    titulo: QUITO
+    lan: 172.16.20.0/24
+    switch: { nombre: s-uio, dpid: "0000000000002001" }
+    dpid_switch_wan: "00000000000020ff"
+    router: { nombre: r-uio, ip_lan: 172.16.20.1, ip_wan: 172.16.255.2 }
+    hosts:
+      - { nombre: hq1, ip: 172.16.20.10 }
+      - { nombre: hq2, ip: 172.16.20.11 }
+      - { nombre: hq3, ip: 172.16.20.12 }
+    servidor_iperf: hq1
