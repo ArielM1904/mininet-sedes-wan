@@ -59,7 +59,12 @@ hr1 tail -4 /tmp/ping_wan.txt   # cuando hayan pasado los 30 s
 Anota cuántos paquetes se perdieron y si la conectividad volvió sola. Repite cortando
 el enlace en la otra sede (`link r-uio s-wan down` en Quito).
 
-**A8. Verificación final.** `verificar` en ambas sedes. Adjunta la salida al informe.
+**A8. Interfaz web.** Abre `http://<IP_PC_Riobamba>:8080` en las dos PCs. Repite A5 y A7
+mirando la página: ¿cuánto tráfico marca el enlace WAN durante iperf3? ¿Qué le pasa al RTT
+mientras corre iperf3? ¿Cuánto tarda en ponerse rojo el enlace? Cierra la sede de Quito y
+observa el aviso "Quito desconectada". Desde Quito: `hq1 curl -s http://172.16.10.100`.
+
+**A9. Verificación final.** `verificar` en ambas sedes. Adjunta la salida al informe.
 
 ## Preguntas para el informe
 
@@ -76,5 +81,9 @@ el enlace en la otra sede (`link r-uio s-wan down` en Quito).
    Propón cómo dar redundancia (segundo enlace, enrutamiento dinámico como OSPF).
 8. ¿Por qué se eligió VXLAN (UDP) y no GRE para unir las dos PCs? ¿Qué cambia si las PCs
    están detrás de NAT?
-9. ¿Qué hace un switch OVS en modo *standalone*? ¿Qué cambiaría al conectar un
+9. ¿Por qué el RTT entre r-rio y r-uio sube tanto mientras corre iperf3 (ver la interfaz web)?
+   Investiga el término *bufferbloat*.
+10. La interfaz web se publica con una IP de gestión (172.16.10.254) y un proxy en el puerto 8080.
+   ¿Por qué no basta con abrir http://172.16.10.100 desde el navegador de la PC?
+11. ¿Qué hace un switch OVS en modo *standalone*? ¿Qué cambiaría al conectar un
    controlador SDN con `--controller`?

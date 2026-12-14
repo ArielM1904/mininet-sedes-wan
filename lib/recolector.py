@@ -32,11 +32,11 @@ def _parse_ip_link(texto):
 
 class Recolector(threading.Thread):
     def __init__(self, net, cfg, sedes, modo, url_base, peer=None, mtu=None,
-                 proceso_web=None):
+                 proceso_web=None, ip_pc=None):
         super().__init__(daemon=True, name='recolector')
         self.net, self.cfg, self.sedes, self.modo = net, cfg, sedes, modo
         self.url_base = url_base.rstrip('/')
-        self.peer, self.mtu = peer, mtu
+        self.peer, self.mtu, self.ip_pc = peer, mtu, ip_pc
         self.proceso_web = proceso_web      # Popen de Flask (solo en la sede web)
         self.intervalo = float(cfg['web'].get('intervalo_s', 2))
         self.parar = threading.Event()
@@ -163,7 +163,7 @@ class Recolector(threading.Thread):
         return {'sede': sede, 'modo': self.modo, 'ts': time.time(),
                 'nodos': nodos, 'enlaces': enlaces, 'vxlan': vxlan,
                 'rtt_ms': rtt, 'wan': wan, 'wan_intf': wan_if,
-                'mtu': self.mtu, 'peer': self.peer}
+                'mtu': self.mtu, 'peer': self.peer, 'pc': self.ip_pc}
 
     def _enviar(self, sede, datos):
         req = urllib.request.Request(f'{self.url_base}/api/estado/{sede}',

@@ -86,7 +86,7 @@ function tarjeta(sede, info, modo) {
       html += fila('Peer (otra PC)', r.peer || '—');
     }
     html += fila('MTU Mininet', r.mtu || '—');
-    html += fila('Reporta desde', info.origen || '—');
+    html += fila('PC de la sede', r.pc || info.origen || '—');
   }
   return html + '</table>';
 }

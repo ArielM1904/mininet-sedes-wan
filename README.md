@@ -17,7 +17,9 @@ levantas** y **la IP de la otra PC**.
 
  hr1 .10 ─┐                                                                    ┌─ hq1 .10
  hr2 .11 ─┼─ s-rio ── r-rio ── s-wan ═══════ túnel VXLAN ═══════ s-wan ── r-uio ── s-uio ─┼─ hq2 .11
- hr3 .12 ─┘      .1(eth0) (eth1).1     UDP 4789, VNI 1020     .2(eth1) (eth0).1      └─ hq3 .12
+ hr3 .12 ─┤      .1(eth0) (eth1).1     UDP 4789, VNI 1020     .2(eth1) (eth0).1      └─ hq3 .12
+ srv-web ─┤ .100  (Flask :80)
+ PC      ─┘ .254  gest0 → proxy socat → http://<IP_PC_Riobamba>:8080
                           │                      ║                      │
                           └── WAN 172.16.255.0/30 (100 Mbps, 5 ms por sentido) ──┘
                                                  ║
@@ -33,6 +35,7 @@ levantas** y **la IP de la otra PC**.
 | Switch WAN | `s-wan` (+ puerto VXLAN `vx0`) | `s-wan` (+ puerto VXLAN `vx0`) |
 | Ruta estática | 172.16.20.0/24 vía 172.16.255.2 | 172.16.10.0/24 vía 172.16.255.1 |
 | Servidor iperf3 (automático) | `hr1` | `hq1` |
+| Servidor web (interfaz gráfica) | `srv-web` 172.16.10.100 | — |
 
 Todos los switches son Open vSwitch en modo **standalone** (aprenden MACs solos,
 **no necesitan controlador**). Las direcciones, nombres, VNI, ancho de banda y
@@ -51,7 +54,8 @@ las dos PCs.
     (por ejemplo `100.x.y.z`). El MTU de la VPN (normalmente 1280) se detecta solo.
 - **VirtualBox:** el adaptador de red de la VM debe estar en modo **"Adaptador puente"**
   (Bridged), **no en "NAT"**. En NAT las dos VMs tienen la misma IP 10.0.2.15 y no se ven.
-- El puerto **4789/udp** no debe estar bloqueado entre las PCs (sede.sh revisa `ufw`).
+- El puerto **4789/udp** no debe estar bloqueado entre las PCs, ni el **8080/tcp** de la PC de
+  Riobamba (para la interfaz web). sede.sh revisa `ufw` y ofrece abrirlos.
 
 Para saber tu IP: `ip -4 -br addr` (la de la VPN aparece en `tailscale0`, `wt0` o `wg0`).
 
@@ -80,6 +84,7 @@ sudo ./sede.sh riobamba --peer <IP_PC_QUITO>
 
 ```bash
 sudo ./sede.sh quito --peer <IP_PC_RIOBAMBA>
+# si la interfaz web está en otra IP (raro):  --web-server <IP_PC_RIOBAMBA>
 ```
 
 Cada script hace primero un **preflight** (root, Open vSwitch, ping al peer, que el
@@ -99,6 +104,7 @@ ya responde.
 | Opción | Para qué |
 |---|---|
 | `--peer IP` | IP de la otra PC (obligatoria salvo en `demo`) |
+| `--web-server IP` | (solo Quito) IP de la PC con la interfaz web. Por defecto, la de `--peer` |
 | `--bw N` | ancho de banda WAN en Mbps (por defecto 100; `0` = sin límite) |
 | `--delay Xms` | retardo WAN por sentido (por defecto 5ms; `0` = sin retardo) |
 | `--mtu N` | fuerza el MTU de Mininet (por defecto el automático) |
@@ -150,7 +156,49 @@ sudo ./diagnostico.sh     # OVS, puerto VXLAN, rutas, MTU y tcpdump de udp/4789
 
 ---
 
-## 5. Modo demo (una sola PC)
+## 5. Interfaz web (diagrama en vivo)
+
+En la PC de **Riobamba** se levanta sola. Ábrela desde el navegador de **cualquiera de las dos PCs**:
+
+```
+http://<IP_PC_Riobamba>:8080        (en la PC de Riobamba también: http://localhost:8080)
+```
+
+El banner de `sede.sh` muestra la URL exacta. La página muestra:
+- el diagrama de las dos sedes: hosts, switches, routers, `srv-web`, enlace WAN y túnel VXLAN.
+  Verde = arriba, rojo = caído, gris = sin datos;
+- el estado en vivo, que se refresca cada 2 s: el RTT entre r-rio y r-uio, el tráfico
+  del enlace WAN en bit/s (lanza un `iperf3` y míralo subir), el puerto `vx0` y la hora
+  del último reporte de cada sede. Si una sede deja de reportar aparece **"Quito desconectada"**;
+- con `link r-rio s-wan down` el enlace WAN se pone en rojo en menos de 5 s.
+
+Cómo funciona: `srv-web` (172.16.10.100) es un host más de Mininet y corre una app Flask
+(`web/app.py`) en el puerto 80. Cada sede tiene un hilo que recoge su estado y lo envía con
+`POST /api/estado/<sede>` cada 2 s: Riobamba directo a 172.16.10.100 y Quito a
+`http://<IP_PC_Riobamba>:8080` por la red física. Para que la página se vea fuera de Mininet,
+la PC de Riobamba se conecta a `s-rio` con la IP de gestión **172.16.10.254** (puerto interno
+`gest0`). Además, `socat` publica `srv-web:80` en el **puerto 8080** de la PC. El gateway de los
+hosts sigue siendo `r-rio`. Todo se borra al salir.
+
+API JSON: `GET /api/estado` (las dos sedes, el grafo y un resumen) y `POST /api/estado/<sede>`.
+La librería del diagrama (Cytoscape.js, MIT) está incluida en `web/static/vendor/`, así que
+funciona **sin internet**.
+
+> ⚠️ **Sin autenticación.** Cualquiera que llegue al puerto 8080 de la PC de Riobamba puede ver
+> el estado y también enviar reportes falsos. Es para la red del laboratorio. No la expongas a
+> Internet y cierra el puerto al terminar (`sudo ufw delete allow 8080/tcp`).
+
+Pruebas (también las hace `verificar`):
+
+```bash
+curl -s http://<IP_PC_Riobamba>:8080/api/estado     # desde AMBAS PCs: JSON con las dos sedes
+mininet-quito> hq1 curl -s http://172.16.10.100      # responde srv-web a través del túnel
+sudo ./verificar.sh --caida   # tumba el WAN unos segundos y mide cuánto tarda la web (<= 5 s)
+```
+
+---
+
+## 6. Modo demo (una sola PC)
 
 ```bash
 sudo ./sede.sh demo
@@ -159,11 +207,12 @@ sudo ./sede.sh demo
 Levanta **las dos sedes en un mismo Mininet**. Los dos routers se conectan al mismo
 `s-wan` por un enlace directo, sin VXLAN. Las IPs, los nombres y el modelado del enlace
 WAN son los mismos que en el modo real, así que sirve para practicar todos los comandos
-(`pingall` sí incluye las dos sedes).
+(`pingall` sí incluye las dos sedes). La interfaz web también funciona en
+`http://localhost:8080` y muestra las dos sedes.
 
 ---
 
-## 6. Problemas comunes
+## 7. Problemas comunes
 
 | Síntoma | Causa probable | Solución |
 |---|---|---|
@@ -179,11 +228,14 @@ WAN son los mismos que en el modo real, así que sirve para practicar todos los 
 | "se solapa con ..." en el preflight | Tu PC ya usa una red 172.16.x (VPN, Docker, etc.) | Cambia las redes en `config/sedes.yaml` en **las dos PCs** |
 | Otra interfaz VXLAN usa el puerto 4789 | Docker Swarm u otra práctica | Bórrala (`sudo ip link del <nombre>`) o detén ese servicio |
 | `hr1 ping hq1` dice "unknown host" | En modo de dos PCs, `hq1` no existe en tu Mininet | Usa la IP: `hr1 ping 172.16.20.10` |
+| La web dice **"Quito desconectada"** | La sede de Quito no está corriendo, o no llega al puerto 8080/tcp de la PC de Riobamba | En Quito: `curl http://<IP_PC_Riobamba>:8080/api/estado`. En Riobamba: `sudo ufw allow 8080/tcp`. El preflight de Quito avisa si no responde |
+| "El puerto 8080/tcp ya está en uso" | Otro programa (Docker, otro servidor) usa el 8080 | Detenlo, o cambia `web.puerto_publico` en `config/sedes.yaml` en **las dos PCs** |
+| La página no carga en la otra PC | Firewall de la PC de Riobamba | `sudo ufw allow 8080/tcp` (sede.sh lo ofrece) |
 | Con VPN el túnel no levanta | El peer no es la IP de la VPN, o la VPN está caída | Usa la IP `100.x` (Tailscale/NetBird) y confirma `ping <IP_VPN>` fuera de Mininet |
 
 ---
 
-## 7. Detalles técnicos
+## 8. Detalles técnicos
 
 - **VXLAN y no GRE:** VXLAN viaja sobre UDP (4789), así que atraviesa firewalls, NAT y
   VPNs overlay. GRE es el protocolo IP 47 y muchos equipos lo descartan.
@@ -210,6 +262,8 @@ WAN son los mismos que en el modo real, así que sirve para practicar todos los 
 | `topologia.py` | topología con la API de Python de Mininet, CLI con comandos extra |
 | `verificar.sh` | pruebas automáticas (ping, MTU, traceroute, iperf3) |
 | `diagnostico.sh` | información para depurar |
+| `web/` | interfaz gráfica: `app.py` (Flask) y `static/` (HTML, JS, Cytoscape) |
+| `lib/recolector.py` | hilo que envía el estado de cada sede a la interfaz web |
 | `config/sedes.yaml` | toda la configuración |
 | `lib/` | código compartido |
 | `GUIA_PRACTICA.md` | actividades y preguntas para el informe |

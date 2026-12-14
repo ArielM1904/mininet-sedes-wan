@@ -512,7 +512,8 @@ def main():
             procesos_web = list(iniciar_web(net, cfg, mtu))
         recolector = Recolector(net, cfg, sedes, 'demo' if demo else 'distribuido',
                                 url_recolector, peer=args.peer, mtu=mtu,
-                                proceso_web=procesos_web[0] if procesos_web else None)
+                                proceso_web=procesos_web[0] if procesos_web else None,
+                                ip_pc=underlay['src'] if underlay else ip_principal())
         recolector.start()
         guardar_estado({
             'modo': 'demo' if demo else 'distribuido', 'sedes_locales': sedes,
