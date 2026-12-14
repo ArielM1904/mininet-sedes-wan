@@ -71,6 +71,7 @@ MODULOS=(openvswitch vxlan sch_netem sch_htb)
 for m in "${MODULOS[@]}"; do
   if modprobe "$m" 2>/dev/null; then ok "módulo $m"; else aviso "no pude cargar $m"; fi
 done
+mkdir -p /etc/modules-load.d
 printf '%s\n' "${MODULOS[@]}" > /etc/modules-load.d/practica-sedes-wan.conf
 ok "Módulos persistentes en /etc/modules-load.d/practica-sedes-wan.conf"
 
