@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Topología de la práctica Riobamba <-> Quito con Mininet.
+
+Normalmente no se llama directo: usa sede.sh, que hace el preflight y
+la limpieza. Uso directo (como root):
+
+    python3 topologia.py --sede riobamba --peer <IP_PC_QUITO>
+    python3 topologia.py --sede quito    --peer <IP_PC_RIOBAMBA>
+    python3 topologia.py --sede demo     # las dos sedes en esta PC
+
+Cada sede:  hosts -- switch LAN -- router Linux -- switch WAN (s-wan)
+En modo distribuido el s-wan de cada PC lleva un puerto VXLAN hacia la
+otra PC; en modo demo los dos routers comparten un único s-wan.
+"""
+
+import argparse
+import functools
+import ipaddress
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lib import verificacion  # noqa: E402
+from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E402
+                       cargar_config, detectar_underlay, guardar_estado,
+                       normalizar_delay, otra_sede, prefijo)
+
+from mininet.cli import CLI  # noqa: E402
+from mininet.link import TCLink  # noqa: E402
+from mininet.log import output, setLogLevel  # noqa: E402
+from mininet.net import Mininet  # noqa: E402
+from mininet.node import Node, OVSBridge, OVSSwitch, RemoteController  # noqa: E402
+from mininet.util import quietRun  # noqa: E402
+
+
+def paso(msg):
+    print(f'\033[36m==>\033[0m {msg}', flush=True)
+
+
+class RouterLinux(Node):
+    """Host de Mininet que reenvía paquetes (router IPv4 estático)."""
+
+    def config(self, **params):
+        super().config(**params)
+        self.cmd('sysctl -qw net.ipv4.ip_forward=1')
+
+
+# ----------------------------------------------------------------------
+# Construcción
+# ----------------------------------------------------------------------
+def intf_wan(cfg, sede):
+    return f"{cfg['sedes'][sede]['router']['nombre']}-eth1"
+
+
+def agregar_sede(net, cfg, sede, sw_wan, shaping):
+    s = cfg['sedes'][sede]
+    plen = prefijo(s['lan'])
+    rt = s['router']
+    router = net.addHost(rt['nombre'], cls=RouterLinux, ip=None)
+    sw = net.addSwitch(s['switch']['nombre'], dpid=s['switch']['dpid'])
+    # eth0 = LAN, eth1 = WAN (nombres fijos para que los scripts los encuentren)
+    net.addLink(router, sw, intfName1=f"{rt['nombre']}-eth0",
+                params1={'ip': f"{rt['ip_lan']}/{plen}"})
+    for h in s['hosts']:
+        host = net.addHost(h['nombre'], ip=f"{h['ip']}/{plen}",
+                           defaultRoute=f"via {rt['ip_lan']}")
+        net.addLink(host, sw)
+    # Enlace WAN con TCLink: el modelado (bw/delay) se aplica a la salida del
+    # router, así cada sentido tiene exactamente `delay` y `bw` (RTT = 2*delay),
+    # igual en modo demo que en modo distribuido.
+    net.addLink(router, sw_wan, cls=TCLink, intfName1=intf_wan(cfg, sede),
+                params1=dict(ip=f"{rt['ip_wan']}/{prefijo(cfg['wan']['red'])}", **shaping))
+    return router
+
+
+def rutas_estaticas(net, cfg, sede):
+    remota = cfg['sedes'][otra_sede(sede)]
+    router = net.get(cfg['sedes'][sede]['router']['nombre'])
+    salida = router.cmd(f"ip route replace {remota['lan']} via {remota['router']['ip_wan']}")
+    if salida.strip():
+        raise RuntimeError(f'no pude agregar la ruta en {router}: {salida.strip()}')
+
+
+def fijar_mtu(net, mtu):
+    for nodo in net.hosts + net.switches:
+        for intf in nodo.intfList():
+            if intf.name != 'lo':
+                nodo.cmd(f'ip link set dev {intf.name} mtu {mtu}')
+
+
+def agregar_vxlan(cfg, peer):
+    v = cfg['vxlan']
+    sw, puerto = cfg['wan']['switch'], v['puerto_ovs']
+    cmd = ['ovs-vsctl', '--if-exists', 'del-port', sw, puerto,
+           '--', 'add-port', sw, puerto,
+           '--', 'set', 'interface', puerto, 'type=vxlan',
+           f'options:remote_ip={peer}', f"options:key={v['vni']}",
+           f"options:dst_port={v['puerto_udp']}"]
+    subprocess.run(cmd, check=True)
+    time.sleep(0.5)
+    ofport = subprocess.run(['ovs-vsctl', 'get', 'interface', puerto, 'ofport'],
+                            capture_output=True, text=True).stdout.strip()
+    err = subprocess.run(['ovs-vsctl', 'get', 'interface', puerto, 'error'],
+                         capture_output=True, text=True).stdout.strip()
+    if ofport in ('', '-1', '[]'):
+        raise RuntimeError(f'OVS no pudo crear el puerto VXLAN {puerto}: {err}')
+
+
+def quitar_vxlan(cfg):
+    subprocess.run(['ovs-vsctl', '--if-exists', 'del-port', cfg['wan']['switch'],
+                    cfg['vxlan']['puerto_ovs']], capture_output=True)
+
+
+def iniciar_iperf(net, cfg, sedes):
+    for sede in sedes:
+        nombre = cfg['sedes'][sede]['servidor_iperf']
+        net.get(nombre).cmd(f'iperf3 -s -D --pidfile {DIR_ESTADO}/iperf-{nombre}.pid')
+
+
+def detener_iperf():
+    if not os.path.isdir(DIR_ESTADO):
+        return
+    for f in os.listdir(DIR_ESTADO):
+        if f.startswith('iperf-') and f.endswith('.pid'):
+            ruta = os.path.join(DIR_ESTADO, f)
+            try:
+                with open(ruta) as fh:
+                    os.kill(int(fh.read().strip()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+            try:
+                os.remove(ruta)
+            except OSError:
+                pass
+
+
+# ----------------------------------------------------------------------
+# Banner
+# ----------------------------------------------------------------------
+def banner(ctx):
+    cfg, B, F = ctx['cfg'], '\033[1m', '\033[0m'
+    titulo = ('DEMO: RIOBAMBA + QUITO en una sola PC' if ctx['demo']
+              else f"SEDE {cfg['sedes'][ctx['sedes'][0]]['titulo']}")
+    L = ['', f'{B}' + '=' * 70, f'  {titulo}', '=' * 70 + F]
+    if ctx['demo']:
+        L.append('  Modo:        demo (enlace directo, sin VXLAN)')
+    else:
+        u = ctx['underlay']
+        remota = cfg['sedes'][otra_sede(ctx['sedes'][0])]['titulo']
+        L.append(f"  Esta PC:     {u['src']} (interfaz {u['dev']}, MTU {u['mtu']})")
+        L.append(f"  Peer:        {ctx['peer']} (PC de {remota}) — VXLAN VNI "
+                 f"{cfg['vxlan']['vni']}, UDP {cfg['vxlan']['puerto_udp']}")
+    origen = ('fijado con --mtu' if ctx['mtu_manual'] else
+              'demo' if ctx['demo'] else f"{ctx['underlay']['mtu']} − {cfg['vxlan']['overhead_bytes']} de VXLAN")
+    L.append(f"  MTU Mininet: {ctx['mtu']} ({origen})")
+    L.append(f"  Enlace WAN:  {ctx['bw'] or 'sin límite'} Mbps, "
+             f"{ctx['delay'] or '0ms'} por sentido")
+    L.append(f"  Controlador: {ctx['controller'] or 'ninguno (switches OVS standalone)'}")
+    for sede in ctx['sedes']:
+        s = cfg['sedes'][sede]
+        r = s['router']
+        rem = cfg['sedes'][otra_sede(sede)]
+        L.append(f"  {B}{s['titulo']}{F}: LAN {s['lan']} switch {s['switch']['nombre']}")
+        L.append(f"    router {r['nombre']}: LAN {r['ip_lan']}  WAN {r['ip_wan']}  "
+                 f"ruta {rem['lan']} via {rem['router']['ip_wan']}")
+        L.append('    hosts: ' + ', '.join(f"{h['nombre']} {h['ip']}" for h in s['hosts']))
+    if ctx.get('estado_remoto'):
+        L.append(f"  Sede remota: {ctx['estado_remoto']}")
+    s = cfg['sedes'][ctx['sedes'][0]]
+    rem = cfg['sedes'][otra_sede(ctx['sedes'][0])]
+    h, hr = s['hosts'][0]['nombre'], rem['hosts'][0]['ip']
+    L += ['', f'{B}  Comandos sugeridos en el CLI:{F}',
+          f'    {h} ping -c 3 {hr}',
+          f'    {h} traceroute -n {hr}',
+          f'    {h} iperf3 -c {hr} -t 10',
+          '    verificar                  pruebas automáticas (pasa/falla)',
+          '    wan delay 50ms bw 10       cambia el enlace WAN de esta PC en caliente',
+          f"    link {s['router']['nombre']} {cfg['wan']['switch']} down   (y luego up)",
+          '    estado                     vuelve a mostrar este resumen',
+          '    exit  (o Ctrl+C dos veces) sale y limpia todo', '']
+    return '\n'.join(L)
+
+
+# ----------------------------------------------------------------------
+# CLI propio
+# ----------------------------------------------------------------------
+class CLISede(CLI):
+    # El CLI original corta el nombre del nodo en el primer '-' (r-rio -> r).
+    identchars = CLI.identchars + '-'
+
+    def __init__(self, net, ctx, **kwargs):
+        self.ctx = ctx
+        self.prompt = ctx['prompt']
+        self._ultimo_ctrl_c = 0.0
+        super().__init__(net, **kwargs)
+
+    def run(self):
+        while True:
+            try:
+                for node in self.mn.values():
+                    while node.waiting:
+                        node.sendInt()
+                        node.waitOutput()
+                if self.isatty():
+                    quietRun('stty echo sane intr ^C')
+                self.cmdloop()
+                break
+            except KeyboardInterrupt:
+                ahora = time.time()
+                if ahora - self._ultimo_ctrl_c < 3:
+                    output('\nSaliendo...\n')
+                    break
+                self._ultimo_ctrl_c = ahora
+                output("\nCtrl+C: escribe 'exit' o pulsa Ctrl+C otra vez para salir y limpiar.\n")
+
+    def do_estado(self, _line):
+        "Muestra el resumen de la sede (IPs, peer, MTU, enlace WAN)."
+        output(banner(self.ctx) + '\n')
+
+    def do_verificar(self, line):
+        """Pruebas automáticas hacia la otra sede.
+           Uso: verificar [riobamba|quito]"""
+        origenes = line.split() or self.ctx['sedes']
+        pids = {h.name: h.pid for h in self.mn.hosts}
+        for desde in origenes:
+            if desde not in self.ctx['sedes']:
+                output(f'La sede {desde} no corre en esta PC.\n')
+                continue
+            verificacion.verificar(self.ctx['cfg'], pids, desde, self.ctx['mtu'],
+                                   imprimir=lambda s: output(s + '\n'))
+
+    def do_wan(self, line):
+        """Cambia el enlace WAN de esta PC en caliente.
+           Uso: wan [bw <Mbps|0>] [delay <Xms|0>]   (0 = sin límite / sin retardo)
+           En modo distribuido cada PC modela su sentido de salida: cambia en las dos."""
+        tok = line.replace('=', ' ').split()
+        if len(tok) % 2:
+            output('Uso: wan [bw <Mbps>] [delay <Xms>]\n')
+            return
+        try:
+            for clave, valor in zip(tok[::2], tok[1::2]):
+                if clave == 'bw':
+                    self.ctx['bw'] = float(valor) or None
+                elif clave == 'delay':
+                    self.ctx['delay'] = normalizar_delay(valor)
+                else:
+                    raise ValueError(f'parámetro desconocido {clave}')
+        except ValueError as e:
+            output(f'Error: {e}\n')
+            return
+        for sede in self.ctx['sedes']:
+            intf = self.mn.get(self.ctx['cfg']['sedes'][sede]['router']['nombre']).intf(
+                intf_wan(self.ctx['cfg'], sede))
+            if self.ctx['bw'] is None and self.ctx['delay'] is None:
+                intf.tc('%s qdisc del dev %s root')
+            else:
+                intf.config(bw=self.ctx['bw'], delay=self.ctx['delay'])
+        output(f"Enlace WAN: {self.ctx['bw'] or 'sin límite'} Mbps, "
+               f"{self.ctx['delay'] or '0ms'} por sentido\n")
+
+
+# ----------------------------------------------------------------------
+# Principal
+# ----------------------------------------------------------------------
+def parse_args():
+    ap = argparse.ArgumentParser(description='Topología Riobamba <-> Quito')
+    ap.add_argument('--sede', required=True, choices=list(SEDES) + ['demo'])
+    ap.add_argument('--peer', help='IP de la otra PC (obligatoria salvo en demo)')
+    ap.add_argument('--controller', metavar='IP:PUERTO',
+                    help='controlador OpenFlow remoto (Ryu/ONOS); por defecto ninguno')
+    ap.add_argument('--bw', type=float, help='Mbps del enlace WAN (0 = sin límite)')
+    ap.add_argument('--delay', help='retardo por sentido, ej. 5ms (0 = sin retardo)')
+    ap.add_argument('--mtu', type=int, help='forzar MTU de Mininet (por defecto automático)')
+    ap.add_argument('--config', help='archivo de configuración (config/sedes.yaml)')
+    ap.add_argument('--autoprueba', action='store_true',
+                    help='en vez de abrir el CLI: pingall + verificar y salir')
+    ap.add_argument('--verbose', action='store_true', help='log detallado de Mininet')
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+    if os.geteuid() != 0:
+        sys.exit('Error: ejecuta como root (sudo).')
+    try:
+        cfg = cargar_config(args.config)
+    except (ErrorConfig, OSError) as e:
+        sys.exit(f'Error en la configuración: {e}')
+
+    demo = args.sede == 'demo'
+    sedes = list(SEDES) if demo else [args.sede]
+    bw = cfg['wan']['bw_mbps'] if args.bw is None else args.bw
+    bw = bw or None
+    try:
+        delay = normalizar_delay(cfg['wan']['delay'] if args.delay is None else args.delay)
+    except ValueError as e:
+        sys.exit(f'Error: {e}')
+
+    underlay = None
+    if not demo:
+        if not args.peer:
+            sys.exit('Error: falta --peer <IP de la otra PC>.')
+        try:
+            if ipaddress.ip_address(args.peer).version != 4:
+                raise ValueError
+        except ValueError:
+            sys.exit(f'Error: --peer debe ser una IPv4 ({args.peer}).')
+        try:
+            underlay = detectar_underlay(args.peer)
+        except RuntimeError as e:
+            sys.exit(f'Error: {e}')
+        if underlay['local']:
+            sys.exit(f'Error: {args.peer} es una IP de ESTA PC; usa la IP de la otra PC.')
+
+    if args.mtu:
+        mtu = args.mtu
+    elif demo:
+        mtu = cfg['wan']['mtu_demo']
+    else:
+        mtu = underlay['mtu'] - cfg['vxlan']['overhead_bytes']
+    if not 576 <= mtu <= 9000:
+        sys.exit(f'Error: MTU calculado {mtu} fuera de rango.')
+
+    controlador = None
+    if args.controller:
+        ip, _, puerto = args.controller.partition(':')
+        controlador = RemoteController('c0', ip=ip, port=int(puerto or 6653))
+        cls_switch = functools.partial(OVSSwitch, failMode='standalone',
+                                       protocols='OpenFlow10,OpenFlow13')
+    else:
+        cls_switch = OVSBridge
+
+    setLogLevel('info' if args.verbose else 'warning')
+    os.makedirs(DIR_ESTADO, exist_ok=True)
+    shaping = {'bw': bw, 'delay': delay}
+    ctx = dict(cfg=cfg, demo=demo, sedes=sedes, peer=args.peer, underlay=underlay,
+               mtu=mtu, mtu_manual=bool(args.mtu), bw=bw, delay=delay,
+               controller=args.controller,
+               prompt=f"mininet-{'demo' if demo else args.sede}> ")
+
+    net = Mininet(topo=None, build=False, switch=cls_switch, controller=None,
+                  autoSetMacs=False)
+    vxlan_creado = False
+    codigo = 0
+    try:
+        paso('Construyendo la topología' + (' (demo)' if demo else f' de {args.sede}'))
+        if controlador:
+            net.addController(controlador)
+        dpid_wan = cfg['sedes'][sedes[0]]['dpid_switch_wan']
+        sw_wan = net.addSwitch(cfg['wan']['switch'], dpid=dpid_wan)
+        for sede in sedes:
+            agregar_sede(net, cfg, sede, sw_wan, shaping)
+        net.build()
+        net.start()
+
+        paso(f'MTU {mtu} en todas las interfaces de Mininet')
+        fijar_mtu(net, mtu)
+        for sede in sedes:
+            rutas_estaticas(net, cfg, sede)
+
+        if not demo:
+            paso(f"Túnel VXLAN {cfg['wan']['switch']}:{cfg['vxlan']['puerto_ovs']} -> "
+                 f"{args.peer} (VNI {cfg['vxlan']['vni']})")
+            agregar_vxlan(cfg, args.peer)
+            vxlan_creado = True
+
+        iniciar_iperf(net, cfg, sedes)
+        guardar_estado({
+            'modo': 'demo' if demo else 'distribuido', 'sedes_locales': sedes,
+            'peer': args.peer, 'underlay': underlay, 'mtu': mtu, 'bw': bw,
+            'delay': delay, 'config': cfg['_ruta'], 'pid': os.getpid(),
+            'switch_wan': cfg['wan']['switch'], 'puerto_vxlan': cfg['vxlan']['puerto_ovs'],
+            'vni': cfg['vxlan']['vni'], 'puerto_udp': cfg['vxlan']['puerto_udp'],
+            'nodos': {h.name: h.pid for h in net.hosts},
+            'routers': {s: cfg['sedes'][s]['router']['nombre'] for s in sedes},
+        })
+
+        if not demo:
+            ctx['estado_remoto'] = comprobar_remoto(net, cfg, args.sede)
+
+        print(banner(ctx), flush=True)
+
+        if args.autoprueba:
+            perdida = net.pingAll()
+            ok = perdida == 0
+            print(f"pingall: {'PASA' if ok else 'FALLA'} ({perdida}% de pérdida)")
+            pids = {h.name: h.pid for h in net.hosts}
+            for sede in sedes:
+                ok = verificacion.verificar(cfg, pids, sede, mtu) and ok
+            codigo = 0 if ok else 1
+        else:
+            CLISede(net, ctx)
+    except KeyboardInterrupt:
+        print('\nInterrumpido.')
+        codigo = 130
+    except Exception as e:  # noqa: BLE001
+        print(f'\033[31mError: {e}\033[0m', file=sys.stderr)
+        codigo = 1
+    finally:
+        paso('Limpiando (iperf3, puerto VXLAN, Mininet)')
+        detener_iperf()
+        if vxlan_creado or not demo:
+            quitar_vxlan(cfg)
+        try:
+            net.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        borrar_estado()
+    return codigo
+
+
+def comprobar_remoto(net, cfg, sede):
+    """Detecta IP WAN duplicada (misma sede en ambas PCs) y si el otro router responde."""
+    local = cfg['sedes'][sede]
+    remota = cfg['sedes'][otra_sede(sede)]
+    router = net.get(local['router']['nombre'])
+    if shutil.which('arping'):
+        out = router.cmd(f"arping -D -q -c 2 -w 3 -I {intf_wan(cfg, sede)} "
+                         f"{local['router']['ip_wan']}; echo rc=$?")
+        if 'rc=1' in out:
+            return ('\033[31m¡CONFLICTO! Otro equipo ya usa '
+                    f"{local['router']['ip_wan']}: ¿la otra PC también levantó "
+                    f"{local['titulo']}? Debe levantar {remota['titulo']}.\033[0m")
+    out = router.cmd(f"ping -c 3 -W 1 {remota['router']['ip_wan']} >/dev/null; echo rc=$?")
+    if 'rc=0' in out:
+        return f"\033[32m{remota['router']['nombre']} responde por el túnel ✔\033[0m"
+    return (f"{remota['router']['nombre']} aún no responde (normal si todavía no "
+            f"levantaste {remota['titulo']} en la otra PC; luego usa 'verificar')")
+
+
+if __name__ == '__main__':
+    sys.exit(main())
