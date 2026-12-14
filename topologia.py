@@ -30,6 +30,7 @@ sys.dont_write_bytecode = True
 RAIZ_REPO = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, RAIZ_REPO)
 from lib import navegador, verificacion  # noqa: E402
+from lib.acciones import Ejecutor  # noqa: E402
 from lib.recolector import Recolector  # noqa: E402
 from lib.comun import (DIR_ESTADO, SEDES, ErrorConfig, borrar_estado,  # noqa: E402
                        cargar_config, detectar_underlay, guardar_estado,
@@ -527,7 +528,7 @@ def main():
     net = Mininet(topo=None, build=False, switch=cls_switch, controller=None,
                   autoSetMacs=False)
     vxlan_creado = False
-    procesos_web, recolector = [], None
+    procesos_web, recolector, ejecutor = [], None, None
     codigo = 0
     try:
         paso('Construyendo la topología' + (' (demo)' if demo else f' de {args.sede}'))
@@ -562,6 +563,9 @@ def main():
                                 proceso_web=procesos_web[0] if procesos_web else None,
                                 ip_pc=underlay['src'] if underlay else ip_principal())
         recolector.start()
+        # Pruebas pedidas desde la página (ping, traceroute...): las corre esta PC
+        ejecutor = Ejecutor(net, cfg, sedes, url_recolector)
+        ejecutor.start()
         guardar_estado({
             'modo': 'demo' if demo else 'distribuido', 'sedes_locales': sedes,
             'peer': args.peer, 'underlay': underlay, 'mtu': mtu, 'bw': bw,
@@ -598,6 +602,8 @@ def main():
         codigo = 1
     finally:
         paso('Limpiando (interfaz web, iperf3, puerto VXLAN, Mininet)')
+        if ejecutor:
+            ejecutor.detener()
         if recolector:
             recolector.detener()
         navegador.cerrar_todo()

@@ -17,9 +17,45 @@
 </header>
 
 <main>
+  <div class="columna">
   <div id="panel-grafo">
     <section id="grafo" aria-label="Diagrama de la topología"></section>
     <div id="alertas" aria-live="polite"></div>
+  </div>
+
+  <section id="pruebas" class="tarjeta" aria-label="Pruebas desde la topología">
+    <h3>Pruebas desde la topología</h3>
+    <form id="form-prueba" autocomplete="off">
+      <label>Herramienta
+        <select id="p-tipo">
+          <option value="ping">ping</option>
+          <option value="traceroute">traceroute</option>
+          <option value="http">HTTP (curl)</option>
+          <option value="iperf">iperf3</option>
+        </select>
+      </label>
+      <label>Origen <select id="p-origen"></select></label>
+      <label class="ancho">Destino
+        <input id="p-destino" list="p-destinos" required
+               placeholder="hq1, 172.16.20.10 o un dominio">
+      </label>
+      <datalist id="p-destinos"></datalist>
+      <span class="opciones" data-tipo="ping">
+        <label>Paquetes <input id="p-cantidad" type="number" min="1" max="20" value="4"></label>
+        <label>Tamaño (B) <input id="p-tamano" type="number" min="0" max="9000" placeholder="56"></label>
+        <label class="check"><input id="p-df" type="checkbox"> No fragmentar</label>
+      </span>
+      <span class="opciones" data-tipo="iperf" hidden>
+        <label>Segundos <input id="p-segundos" type="number" min="1" max="15" value="5"></label>
+        <span id="p-servidores" class="tenue pista"></span>
+      </span>
+      <button type="submit" id="p-ejecutar">Ejecutar</button>
+    </form>
+    <p class="tenue">Clic en un nodo del diagrama: origen · clic derecho: destino.
+      Los comandos corren dentro de Mininet, en la PC de la sede del origen.</p>
+    <div id="p-error" class="error-form" role="alert"></div>
+    <div id="consola" aria-live="polite"></div>
+  </section>
   </div>
   <aside>
     <div class="tarjeta" id="tarjeta-riobamba"></div>
@@ -28,8 +64,8 @@
       <h3>Leyenda</h3>
       <p><span class="punto arriba"></span> arriba &nbsp; <span class="punto abajo"></span> caído
          &nbsp; <span class="punto sin-datos"></span> sin datos</p>
-      <p class="tenue">Se actualiza cada 2 s. Prueba en el CLI: <code>link r-rio s-wan down</code>
-        o <code>hr1 iperf3 -c 172.16.20.10 -t 20</code>.</p>
+      <p class="tenue">Se actualiza cada 2 s. Lanza un iperf3 abajo y mira subir el tráfico del
+        WAN, o córtalo con el botón de cada sede (en el CLI: <code>link r-rio s-wan down</code>).</p>
       <p class="tenue">API: <a href="/api/estado">/api/estado</a></p>
     </div>
   </aside>

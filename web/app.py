@@ -9,6 +9,7 @@ Sin autenticación: es para uso de laboratorio.
 """
 
 import argparse
+import itertools
 import logging
 import os
 import sys
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.dont_write_bytecode = True
 from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
 
+from lib import acciones  # noqa: E402
 from lib.comun import SEDES, cargar_config  # noqa: E402
 
 ESTATICOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
@@ -26,6 +28,11 @@ app = Flask(__name__, static_folder=ESTATICOS, static_url_path='/static')
 CFG = None
 REPORTES = {}            # sede -> {'recibido': epoch, 'datos': {...}}
 CANDADO = threading.Lock()
+ACCIONES = {}            # id -> orden + estado + salida (las últimas MAX_ACCIONES)
+CONTADOR = itertools.count(1)
+MAX_ACCIONES = 60
+MAX_ACTIVAS_POR_SEDE = 3
+ESPERA_TOMA_S = 8        # si la sede no toma la orden en este tiempo => error
 
 
 # ----------------------------------------------------------------------
@@ -53,6 +60,102 @@ def recibir(sede):
 @app.get('/api/estado')
 def estado():
     return jsonify(construir_estado())
+
+
+@app.get('/api/nodos')
+def nodos():
+    """Nodos, dominio y servidores iperf3, para armar el formulario de pruebas."""
+    lista = acciones.nodos_config(CFG)
+    return jsonify(
+        sedes={sede: {'titulo': CFG['sedes'][sede]['titulo'],
+                      'nodos': [{'nombre': n, **v} for n, v in lista.items() if v['sede'] == sede],
+                      'iperf': CFG['sedes'][sede]['servidor_iperf']}
+               for sede in SEDES},
+        dominio=CFG['web']['dominio'])
+
+
+# ----------------------------------------------------------------------
+# Pruebas lanzadas desde la página (las ejecuta cada sede: lib/acciones.py)
+# ----------------------------------------------------------------------
+def _vencer(ahora):
+    """Marca como error lo que ninguna sede tomó o dejó de informar. Con CANDADO."""
+    for a in ACCIONES.values():
+        if a['estado'] == 'pendiente' and ahora - a['creado'] > ESPERA_TOMA_S:
+            titulo = CFG['sedes'][a['sede']]['titulo'].capitalize()
+            a.update(estado='error', fin=ahora,
+                     salida=f'La sede {titulo} no tomó la orden en {ESPERA_TOMA_S} s: '
+                            '¿está levantada y conectada a la interfaz web?\n')
+        elif a['estado'] == 'en-curso' and ahora - a['actualizado'] > acciones.DURACION_MAX + 10:
+            a.update(estado='error', fin=ahora, salida=a['salida'] + '(la sede dejó de informar)\n')
+
+
+def _publica(a):
+    return {k: a.get(k) for k in ('id', 'tipo', 'sede', 'origen', 'destino', 'descripcion',
+                                  'estado', 'salida', 'codigo', 'creado', 'fin')}
+
+
+@app.post('/api/acciones')
+def crear_accion():
+    try:
+        orden = acciones.validar(CFG, request.get_json(silent=True))
+    except acciones.OrdenInvalida as e:
+        return jsonify(error=str(e)), 400
+    ahora = time.time()
+    with CANDADO:
+        _vencer(ahora)
+        activas = sum(1 for a in ACCIONES.values()
+                      if a['sede'] == orden['sede'] and a['estado'] in ('pendiente', 'en-curso'))
+        if activas >= MAX_ACTIVAS_POR_SEDE:
+            return jsonify(error=f'ya hay {activas} pruebas en curso en esa sede; espera a que '
+                                 'terminen'), 429
+        ident = str(next(CONTADOR))
+        ACCIONES[ident] = {**orden, 'id': ident, 'estado': 'pendiente', 'salida': '',
+                           'codigo': None, 'creado': ahora, 'actualizado': ahora, 'fin': None,
+                           'descripcion': acciones.describir(orden)}
+        for viejo in list(ACCIONES)[:-MAX_ACCIONES]:
+            del ACCIONES[viejo]
+        return jsonify(_publica(ACCIONES[ident])), 201
+
+
+@app.get('/api/acciones/<ident>')
+def ver_accion(ident):
+    with CANDADO:
+        _vencer(time.time())
+        a = ACCIONES.get(ident)
+        return (jsonify(_publica(a)), 200) if a else (jsonify(error='no existe'), 404)
+
+
+@app.post('/api/acciones/tomar/<sede>')
+def tomar_acciones(sede):
+    """Lo llama el ejecutor de cada sede cada 0,5 s: entrega sus órdenes pendientes."""
+    if sede not in SEDES:
+        return jsonify(error=f'sede desconocida: {sede}'), 404
+    ahora = time.time()
+    with CANDADO:
+        _vencer(ahora)
+        tomadas = []
+        for a in ACCIONES.values():
+            if a['sede'] == sede and a['estado'] == 'pendiente':
+                a.update(estado='en-curso', actualizado=ahora)
+                tomadas.append({k: v for k, v in a.items() if k not in ('salida',)})
+    return jsonify(acciones=tomadas)
+
+
+@app.post('/api/acciones/<ident>/salida')
+def salida_accion(ident):
+    datos = request.get_json(silent=True) or {}
+    ahora = time.time()
+    with CANDADO:
+        a = ACCIONES.get(ident)
+        if not a:
+            return jsonify(error='no existe'), 404
+        if a['estado'] != 'en-curso':
+            return jsonify(ok=False)
+        a.update(salida=str(datos.get('salida', ''))[-acciones.LIMITE_SALIDA:], actualizado=ahora)
+        if datos.get('terminado'):
+            codigo = datos.get('codigo')
+            a.update(estado='terminado' if codigo == 0 else 'error', codigo=codigo, fin=ahora)
+    return jsonify(ok=True)
 
 
 # ----------------------------------------------------------------------

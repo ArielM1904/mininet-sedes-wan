@@ -198,12 +198,29 @@ la PC de Riobamba se conecta a `s-rio` con la IP de gestión **172.16.10.254** (
 `gest0`). Además, `socat` publica `srv-web:80` en el **puerto 8080** de la PC. El gateway de los
 hosts sigue siendo `r-rio`. Todo se borra al salir.
 
-API JSON: `GET /api/estado` (las dos sedes, el grafo y un resumen) y `POST /api/estado/<sede>`.
+**Pruebas desde la página.** Debajo del diagrama hay un panel para lanzar, desde cualquier
+host o router de las dos sedes:
+- **ping**, con número de paquetes, tamaño y *no fragmentar* (prueba `1500` con *no fragmentar*:
+  `message too long, mtu=1450` muestra el MTU del túnel);
+- **traceroute**, **HTTP** (curl a una IP o a `www.sedes-wan.com`) e **iperf3** (los servidores
+  son `hr1` y `hq1`; mientras corre, el tráfico sube en el enlace WAN del diagrama);
+- **Cortar WAN / Restablecer WAN**, con los botones de la tarjeta de cada sede (como
+  `link r-rio s-wan down|up`; al restablecer se vuelve a poner la ruta estática).
+
+Clic en un nodo del diagrama lo elige como origen; clic derecho, como destino. La salida aparece en
+vivo. Cómo funciona: la página deja la orden en la app (`POST /api/acciones`) y el ejecutor de la
+sede del **origen** (un hilo de `topologia.py`, en esa PC) la toma cada 0,5 s, la corre en el nodo
+y devuelve la salida (`lib/acciones.py`). Por eso, para lanzar algo desde `hq1`, la sede de Quito
+tiene que estar levantada (si no, en 8 s la orden sale con error). Las órdenes son fijas: el
+destino solo puede ser una IP, un nodo o un dominio, y nunca pasa por una shell.
+
+API JSON: `GET /api/estado` (las dos sedes, el grafo y un resumen), `POST /api/estado/<sede>`,
+`GET /api/nodos`, `POST /api/acciones` y `GET /api/acciones/<id>`.
 La librería del diagrama (Cytoscape.js, MIT) está incluida en `web/static/vendor/`, así que
 funciona **sin internet**.
 
 > ⚠️ **Sin autenticación.** Cualquiera que llegue al puerto 8080 de la PC de Riobamba puede ver
-> el estado y también enviar reportes falsos. Es para la red del laboratorio. No la expongas a
+> el estado, enviar reportes falsos, lanzar pruebas y **cortar el enlace WAN**. Es para la red del laboratorio. No la expongas a
 > Internet y cierra el puerto al terminar (`sudo ufw delete allow 8080/tcp`).
 
 Pruebas (también las hace `verificar`):
